@@ -41,5 +41,7 @@ export async function salaryRoutes(app: FastifyInstance, options: { controller: 
   app.get("/:periodId", { preHandler: viewer, schema: { params: PeriodParams }, handler: c.salaries });
   app.post("/:periodId/generate", { preHandler: admin, schema: { params: PeriodParams, body: SalaryGenerateBody }, handler: c.generate });
   app.post("/:periodId/pay", { preHandler: payer, schema: { params: PeriodParams, body: SalaryPayBody }, handler: c.pay });
+  app.get("/:periodId/payment-status", { preHandler: viewer, schema: { params: PeriodParams }, handler: c.paymentStatus });
+  app.post("/:periodId/payment/cancel", { preHandler: payer, schema: { params: PeriodParams, body: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 500 }) }) }, handler: c.cancelPayment });
   app.post("/records/:id/cancel", { preHandler: admin, schema: { params: IdParams, body: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 500 }) }) }, handler: c.cancel });
 }

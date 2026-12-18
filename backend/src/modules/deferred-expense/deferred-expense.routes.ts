@@ -64,4 +64,16 @@ export async function deferredExpenseRoutes(
     },
     handler: options.controller.amortize,
   });
+
+  app.post("/records/:id/cancel", {
+    preHandler: editor,
+    schema: {
+      tags: ["长期待摊费用"],
+      summary: "撤销单期长期待摊费用摊销凭证",
+      security: [{ bearerAuth: [] }],
+      params: Type.Object({ id: Type.Integer({ minimum: 1 }) }),
+      body: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 500 }) }),
+    },
+    handler: options.controller.cancelRecord,
+  });
 }

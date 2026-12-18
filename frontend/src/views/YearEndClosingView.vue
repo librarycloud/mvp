@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { api } from "../utils/api";
 
+const route = useRoute();
 const router = useRouter();
 const activeTab = ref<"monthly" | "annual">("monthly");
 
@@ -28,6 +29,7 @@ const profitAccountId = ref<number | "">("");
 const retainedEarningsAccountId = ref<number | "">("");
 const result = ref<any>();
 const annualLoading = ref(false);
+const surchargeStatus = ref<{ hasAccrued: boolean; voucher: any | null } | null>(null);
 
 async function loadAccounts() {
   if (!accounts.value.length) {
@@ -49,11 +51,16 @@ async function loadPeriods() {
   try {
     const list = await api.get<any[]>("/accounting-periods");
     periods.value = list;
-    const openPeriod = list.find((p: any) => p.status === 0);
-    if (openPeriod) {
-      selectedPeriodId.value = openPeriod.id;
-    } else if (list.length) {
-      selectedPeriodId.value = list[0].id;
+    const queryPeriodId = Number(route.query.periodId);
+    if (Number.isInteger(queryPeriodId) && list.some((p: any) => p.id === queryPeriodId)) {
+      selectedPeriodId.value = queryPeriodId;
+    } else {
+      const openPeriod = list.find((p: any) => p.status === 0);
+      if (openPeriod) {
+        selectedPeriodId.value = openPeriod.id;
+      } else if (list.length) {
+        selectedPeriodId.value = list[0].id;
+      }
     }
     await loadMonthlyStatus();
   } catch (err: any) {
@@ -64,13 +71,15 @@ async function loadPeriods() {
 async function loadMonthlyStatus() {
   if (!selectedPeriodId.value) {
     monthlyStatus.value = null;
+    surchargeStatus.value = null;
     return;
   }
-  try {
-    monthlyStatus.value = await api.get(`/year-end-closings/monthly-pnl/${selectedPeriodId.value}/status`);
-  } catch {
-    monthlyStatus.value = null;
-  }
+  const [pnl, surcharge] = await Promise.all([
+    api.get<any>(`/year-end-closings/monthly-pnl/${selectedPeriodId.value}/status`).catch(() => null),
+    api.get<{ hasAccrued: boolean; voucher: any | null }>(`/tax/surcharges/${selectedPeriodId.value}/status`).catch(() => null),
+  ]);
+  monthlyStatus.value = pnl;
+  surchargeStatus.value = surcharge;
 }
 
 watch(selectedPeriodId, () => {
@@ -80,7 +89,12 @@ watch(selectedPeriodId, () => {
 async function loadPreview() {
   annualLoading.value = true;
   try {
-    preview.value = await api.get(`/year-end-closings/${year.value}/preview`);
+    const [prev, existing] = await Promise.all([
+      api.get(`/year-end-closings/${year.value}/preview`),
+      api.get<any>(`/year-end-closings/${year.value}`).catch(() => null),
+    ]);
+    preview.value = prev;
+    result.value = existing?.status === 2 ? existing : null;
     await loadAccounts();
   } finally {
     annualLoading.value = false;
@@ -131,6 +145,27 @@ async function handleAccrueSurcharges() {
     ElMessage.success(`附加税费计提凭证生成成功：${voucherNo}`);
     if (!monthlyResult.value) monthlyResult.value = {};
     monthlyResult.value.taxVoucher = voucherNo;
+    await loadMonthlyStatus();
+  } finally {
+    monthlyLoading.value = false;
+  }
+}
+async function handleCancelSurcharges() {
+  if (!selectedPeriodId.value) return;
+  let res: { value: string };
+  try {
+    res = await ElMessageBox.prompt("请输入撤销原因", "撤销附加税计提凭证", {
+      inputValidator: (v) => Boolean(v?.trim()) || "撤销原因不能为空",
+    });
+  } catch {
+    return;
+  }
+  monthlyLoading.value = true;
+  try {
+    const out = await api.post<any>(`/tax/surcharges/${selectedPeriodId.value}/cancel`, { reason: res.value });
+    if (monthlyResult.value) monthlyResult.value.taxVoucher = undefined;
+    ElMessage.success(`已撤销附加税计提凭证（${out.voidedVoucherNo ?? ''}）`);
+    await loadMonthlyStatus();
   } finally {
     monthlyLoading.value = false;
   }
@@ -181,7 +216,13 @@ async function handleCancelMonthlyPnl() {
 }
 
 onMounted(async () => {
-  await Promise.all([loadAccounts(), loadPeriods()]);
+  await Promise.all([
+    loadAccounts(),
+    loadPeriods(),
+    api.get<any>(`/year-end-closings/${year.value}`).then((existing) => {
+      if (existing?.status === 2) result.value = existing;
+    }).catch(() => null),
+  ]);
 });
 </script>
 
@@ -248,13 +289,24 @@ onMounted(async () => {
                 自动按当期应交增值税税额，计算并生成城建税 (7%)、教育费附加 (3%)、地方教育附加 (2%) 计提凭证，计入「税金及附加」。
               </p>
               <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px;">
-                <span v-if="monthlyResult?.taxVoucher" style="color: #67c23a; font-size: 13px;">
-                  ✓ 已生成凭证：<strong>{{ monthlyResult.taxVoucher }}</strong>
+                <span v-if="surchargeStatus?.hasAccrued || monthlyResult?.taxVoucher" style="color: #67c23a; font-size: 13px;">
+                  ✓ 已生成凭证：<strong>{{ surchargeStatus?.voucher?.voucherNo || monthlyResult?.taxVoucher }}</strong>
                 </span>
                 <span v-else style="color: #909399; font-size: 13px;">尚未生成当期计提凭证</span>
-                <el-button type="primary" plain :disabled="!selectedPeriodId" @click="handleAccrueSurcharges">
-                  立即计提附加税费
-                </el-button>
+                <div style="display: flex; gap: 8px;">
+                  <el-button
+                    v-if="surchargeStatus?.hasAccrued"
+                    type="danger"
+                    plain
+                    :loading="monthlyLoading"
+                    @click="handleCancelSurcharges"
+                  >
+                    撤销计提
+                  </el-button>
+                  <el-button type="primary" plain :disabled="!selectedPeriodId || surchargeStatus?.hasAccrued" @click="handleAccrueSurcharges">
+                    立即计提附加税费
+                  </el-button>
+                </div>
               </div>
             </el-card>
 

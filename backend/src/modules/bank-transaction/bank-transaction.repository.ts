@@ -1,5 +1,5 @@
 import { Prisma, type PrismaClient } from "../../generated/prisma/client.js";
-import { IMPORT_STATUS } from "../../common/status-codes.js";
+import { IMPORT_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import { AppError } from "../../common/errors/app-error.js";
 import type {
   BankImportContext,
@@ -155,7 +155,7 @@ export class PrismaBankTransactionRepository implements BankTransactionRepositor
       this.prisma.bankTransaction.findMany({
         where,
         include: {
-          voucher: { select: { id: true, voucherNo: true, status: true } },
+          voucher: { select: { id: true, voucherNo: true, status: true, sourceType: true } },
           reconciliationMatches: {
             where: { deletedAt: null },
             select: { matchedAmount: true },
@@ -194,7 +194,7 @@ export class PrismaBankTransactionRepository implements BankTransactionRepositor
       where: { id, deletedAt: null },
       include: {
         importBatch: { select: { id: true, originalName: true, createdAt: true } },
-        voucher: { select: { id: true, voucherNo: true, status: true } },
+        voucher: { select: { id: true, voucherNo: true, status: true, sourceType: true } },
         reconciliationMatches: {
           where: { deletedAt: null },
           select: { matchedAmount: true },
@@ -221,14 +221,29 @@ export class PrismaBankTransactionRepository implements BankTransactionRepositor
 
   async linkVoucher(transactionId: number, voucherId: number, actorId: number): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM bank_transactions WHERE id = ${transactionId} AND deleted_at IS NULL FOR UPDATE`;
+      }
       const transaction = await tx.bankTransaction.findFirst({
         where: { id: transactionId, deletedAt: null },
+        include: {
+          reimbursementPayment: { select: { id: true } },
+          taxPayment: { select: { id: true } },
+          receivableSettlement: { select: { id: true } },
+          payableSettlement: { select: { id: true } },
+        },
       });
       if (!transaction) throw new AppError("BANK_TRANSACTION_NOT_FOUND", "银行流水不存在", 404);
+      if (transaction.voucherId || transaction.reimbursementPayment || transaction.taxPayment || transaction.receivableSettlement || transaction.payableSettlement) {
+        throw new AppError("BANK_TRANSACTION_ALREADY_LINKED", "该银行流水已关联凭证或业务单据，请先撤销原关联后再操作", 409);
+      }
       const voucher = await tx.voucher.findFirst({
         where: { id: voucherId, deletedAt: null },
       });
       if (!voucher) throw new AppError("VOUCHER_NOT_FOUND", "记账凭证不存在", 404);
+      if (voucher.status === VOUCHER_STATUS.VOID) {
+        throw new AppError("VOUCHER_ALREADY_VOID", "已作废凭证不能关联银行流水", 409);
+      }
 
       await tx.bankTransaction.update({
         where: { id: transactionId },

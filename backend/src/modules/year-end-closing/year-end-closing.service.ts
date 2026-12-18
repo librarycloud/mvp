@@ -4,6 +4,7 @@ import { canManageAccounting } from "../../common/auth/authorization.js";
 import { ACCOUNTING_PERIOD_STATUS, POSTING_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { YearEndActor, YearEndInput } from "./year-end-closing.types.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
+import { voidSourceManagedVoucher } from "../voucher/voucher-source-cleanup.helper.js";
 
 const ZERO = new Prisma.Decimal(0);
 type Tx = Prisma.TransactionClient;
@@ -210,28 +211,28 @@ export class YearEndClosingService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      const closing = await tx.yearEndClosing.findFirst({ where: { fiscalYear, deletedAt: null } });
+      const closing = await tx.yearEndClosing.findFirst({
+        where: { fiscalYear, deletedAt: null },
+        include: { voucher: { include: { period: { select: { status: true } } } } },
+      });
       if (!closing) {
         throw new AppError("YEAR_END_CLOSING_NOT_FOUND", "年度结转不存在", 404);
       }
       if (closing.status !== POSTING_STATUS.POSTED) {
         throw new AppError("YEAR_END_NOT_POSTED", "年度结转已撤销", 409);
       }
+      if (closing.voucher?.period?.status === ACCOUNTING_PERIOD_STATUS.LOCKED) {
+        throw new AppError("PERIOD_LOCKED", "结转所属期间已锁定，无法撤销年度结转", 409);
+      }
 
-      await tx.voucher.update({
-        where: { id: closing.voucherId },
-        data: {
-          status: VOUCHER_STATUS.VOID,
-          voidById: actor.actorId,
-          voidAt: new Date(),
-          voidReason: trimmedReason,
-        },
+      const now = new Date();
+      await voidSourceManagedVoucher(tx, closing.voucherId, actor.actorId, trimmedReason, {
+        eventType: "YEAR_END",
+        clearBankTransactions: false,
+        now,
       });
 
-      const result = await tx.yearEndClosing.update({
-        where: { id: closing.id },
-        data: { status: POSTING_STATUS.VOID },
-      });
+      await tx.yearEndClosing.delete({ where: { id: closing.id } });
 
       await this.audit(tx, actor.actorId, "UPDATE", closing.id, {
         fiscalYear,
@@ -239,7 +240,7 @@ export class YearEndClosingService {
         reason: trimmedReason,
       });
 
-      return result;
+      return { ...closing, status: POSTING_STATUS.VOID };
     });
   }
 
@@ -364,10 +365,12 @@ export class YearEndClosingService {
     const vouchers = await this.prisma.voucher.findMany({
       where: {
         periodId: period.id,
-        category: "CLOSING",
-        summary: { contains: "期末损益结转" },
         deletedAt: null,
         status: { not: VOUCHER_STATUS.VOID },
+        OR: [
+          { accountingEvents: { some: { eventType: "MONTHLY_PNL", deletedAt: null } } },
+          { category: "CLOSING", summary: { startsWith: `${period.periodCode}期末损益结转` } },
+        ],
       },
       select: {
         id: true,
@@ -417,10 +420,12 @@ export class YearEndClosingService {
       const closingVouchers = await tx.voucher.findMany({
         where: {
           periodId: period.id,
-          category: "CLOSING",
-          summary: { contains: "期末损益结转" },
           deletedAt: null,
           status: { not: VOUCHER_STATUS.VOID },
+          OR: [
+            { accountingEvents: { some: { eventType: "MONTHLY_PNL", deletedAt: null } } },
+            { category: "CLOSING", summary: { startsWith: `${period.periodCode}期末损益结转` } },
+          ],
         },
       });
 
@@ -492,10 +497,12 @@ export class YearEndClosingService {
       const existingClosingVouchers = await tx.voucher.findMany({
         where: {
           periodId: period.id,
-          category: "CLOSING",
-          summary: { contains: "期末损益结转" },
           deletedAt: null,
           status: { not: VOUCHER_STATUS.VOID },
+          OR: [
+            { accountingEvents: { some: { eventType: "MONTHLY_PNL", deletedAt: null } } },
+            { category: "CLOSING", summary: { startsWith: `${period.periodCode}期末损益结转` } },
+          ],
         },
       });
       if (existingClosingVouchers.length > 0) {

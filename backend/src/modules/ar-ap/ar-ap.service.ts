@@ -5,6 +5,7 @@ import { canManageAccounting } from "../../common/auth/authorization.js";
 import { AR_AP_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { AccountingPeriodResolver } from "../accounting-period/accounting-period.types.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
+import { assertAndCleanVoucherReconciliation, softDeleteVoucherEvents } from "../voucher/voucher-source-cleanup.helper.js";
 import type { ArApActor, ArApDocumentKind, ArApPartyKind, DocumentInput, FollowUpInput, PartyInput, SettlementInput } from "./ar-ap.types.js";
 
 export interface StatementItem {
@@ -130,11 +131,20 @@ export class ArApService {
       if (!document) throw new AppError("AR_AP_DOCUMENT_NOT_FOUND", "往来单据不存在", 404);
       const outstanding = document.amount.minus(document.settledAmount);
       if (document.status === AR_AP_STATUS.SETTLED || outstanding.lessThan(amount)) throw new AppError("SETTLEMENT_EXCEEDS_BALANCE", "收付款金额超过未核销余额", 409, { outstanding: outstanding.toString() });
-      await this.validateAccounts(tx, input.bankAccountId, input.settlementAccountId);
+      await this.validateAccounts(tx, input.bankAccountId, input.settlementAccountId, Boolean(input.bankTransactionId));
       let bankRemaining = ZERO;
       if (input.bankTransactionId) {
         if (typeof tx.$queryRaw === "function") await tx.$queryRaw`SELECT id FROM bank_transactions WHERE id = ${input.bankTransactionId} AND deleted_at IS NULL FOR UPDATE`;
-        const bankRow = await tx.bankTransaction.findFirst({ where: { id: input.bankTransactionId, deletedAt: null, reimbursementPayment: null, taxPayment: null } });
+        const bankRow = await tx.bankTransaction.findFirst({
+          where: {
+            id: input.bankTransactionId,
+            deletedAt: null,
+            reimbursementPayment: null,
+            taxPayment: null,
+            receivableSettlement: null,
+            payableSettlement: null,
+          },
+        });
         const profile = await tx.companyProfile.findFirst({ where: { deletedAt: null }, select: { bankAccount: true } });
         const bankFlow = bankRow ? this.bankDirection(bankRow, profile?.bankAccount) : null;
         const bank = bankRow ? { ...bankRow, amount: bankRow.amount.abs() } : null;
@@ -193,7 +203,20 @@ export class ArApService {
     const name = "customer" in document ? document.customer.name : document.supplier.name;
     const amount = document.amount.minus(document.settledAmount);
     const [rows, profile] = await Promise.all([
-      this.prisma.bankTransaction.findMany({ where: { deletedAt: null, voucherId: null, amount: { in: [amount, amount.negated()] }, OR: [{ payerName: { contains: name } }, { payeeName: { contains: name } }] }, orderBy: { transactionDate: "desc" }, take: 20 }),
+      this.prisma.bankTransaction.findMany({
+        where: {
+          deletedAt: null,
+          voucherId: null,
+          reimbursementPayment: null,
+          taxPayment: null,
+          receivableSettlement: null,
+          payableSettlement: null,
+          amount: { in: [amount, amount.negated()] },
+          OR: [{ payerName: { contains: name } }, { payeeName: { contains: name } }],
+        },
+        orderBy: { transactionDate: "desc" },
+        take: 20,
+      }),
       this.prisma.companyProfile.findFirst({ where: { deletedAt: null }, select: { bankAccount: true } }),
     ]);
     const expectedDirection = kind === "receivable" ? "INFLOW" : "OUTFLOW";
@@ -215,8 +238,15 @@ export class ArApService {
       if (!settlement) throw new AppError("SETTLEMENT_NOT_FOUND", "核销记录不存在", 404);
       if (settlement.status !== VOUCHER_STATUS.POSTED) throw new AppError("SETTLEMENT_NOT_POSTED", "仅已记账核销可以撤销", 409);
       await this.periods.assertVoucherOperation(settlement.voucher.periodId);
-      const voucher = await tx.voucher.updateMany({ where: { id: settlement.voucherId, status: VOUCHER_STATUS.POSTED, deletedAt: null }, data: { status: VOUCHER_STATUS.VOID, voidById: actor.actorId, voidAt: new Date(), voidReason: trimmed } });
+      const now = new Date();
+      const voucher = await tx.voucher.updateMany({ where: { id: settlement.voucherId, status: VOUCHER_STATUS.POSTED, deletedAt: null }, data: { status: VOUCHER_STATUS.VOID, voidById: actor.actorId, voidAt: now, voidReason: trimmed } });
       if (voucher.count !== 1) throw new AppError("SETTLEMENT_STATE_CONFLICT", "核销状态已发生变化", 409);
+      await assertAndCleanVoucherReconciliation(tx, settlement.voucherId, {
+        clearBankTransactions: true,
+        clearVoucherSources: true,
+        now,
+      });
+      await softDeleteVoucherEvents(tx, settlement.voucherId, { now });
       if (settlement.bankTransactionId) await tx.bankTransaction.updateMany({ where: { id: settlement.bankTransactionId, voucherId: settlement.voucherId }, data: { voucherId: null } });
       if (kind === "receivable") {
         const row = await tx.receivableSettlement.findUniqueOrThrow({ where: { id: settlementId } });
@@ -511,7 +541,19 @@ export class ArApService {
   private assertParty(input: Pick<PartyInput, "code" | "name">) { if (!input.code.trim() || !input.name.trim()) throw new AppError("INVALID_PARTY", "客户或供应商编码、名称不能为空", 400); }
   private amount(value: string) { if (!/^\d{1,15}(\.\d{1,4})?$/.test(value) || new Prisma.Decimal(value).lessThanOrEqualTo(0)) throw new AppError("INVALID_AMOUNT", "金额必须为大于零且最多四位小数的数值", 400); return new Prisma.Decimal(value); }
   private date(value: string, field: string) { const date = new Date(`${value}T00:00:00.000Z`); if (Number.isNaN(date.getTime())) throw new AppError("INVALID_DATE", `${field}无效`, 400); return date; }
-  private async validateAccounts(tx: Prisma.TransactionClient, ...ids: number[]) { const accounts = await tx.account.findMany({ where: { id: { in: ids }, deletedAt: null, isEnabled: true, isLeaf: true }, select: { id: true } }); if (accounts.length !== new Set(ids).size) throw new AppError("ACCOUNT_NOT_POSTABLE", "收付款科目不存在、未启用或不是末级科目", 400); }
+  private async validateAccounts(tx: Prisma.TransactionClient, bankAccountId: number, settlementAccountId: number, requireBankDeposit = false) {
+    const accounts = await tx.account.findMany({ where: { id: { in: [bankAccountId, settlementAccountId] }, deletedAt: null, isEnabled: true, isLeaf: true }, select: { id: true, code: true } });
+    if (accounts.length !== new Set([bankAccountId, settlementAccountId]).size) throw new AppError("ACCOUNT_NOT_POSTABLE", "收付款科目不存在、未启用或不是末级科目", 400);
+    const bankAccount = accounts.find(a => a.id === bankAccountId);
+    if (bankAccount?.code) {
+      if (requireBankDeposit && !bankAccount.code.startsWith("1002")) {
+        throw new AppError("INVALID_BANK_ACCOUNT", "关联银行流水时资金科目必须是 1002 银行存款末级科目", 400);
+      }
+      if (!/^(1001|1002|1012)/.test(bankAccount.code)) {
+        throw new AppError("INVALID_BANK_ACCOUNT", "资金科目必须是库存现金、银行存款或其他货币资金末级科目", 400);
+      }
+    }
+  }
   private bankDirection(item: { amount: Prisma.Decimal; payerAccount: string | null; payeeAccount: string | null; reconciliationDirection?: string | null }, companyBankAccount?: string | null) {
     if (item.reconciliationDirection === "INFLOW" || item.reconciliationDirection === "OUTFLOW") return item.reconciliationDirection;
     const normalize = (value?: string | null) => value?.replace(/\D/g, "") ?? "";

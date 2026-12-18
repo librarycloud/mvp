@@ -36,6 +36,7 @@ const suiteStatus = ref<{
   vouchers?: any[];
   duplicateCount: number;
 } | null>(null);
+const suiteSurchargeStatus = ref<{ hasAccrued: boolean; voucher: any | null } | null>(null);
 
 async function load() { loading.value = true; try { rows.value = await api.get<Period[]>('/accounting-periods'); } finally { loading.value = false; } }
 async function create() { await api.post('/accounting-periods', form); visible.value = false; ElMessage.success('会计期间已创建'); await load(); }
@@ -79,11 +80,12 @@ async function reopen(row: Period) {
 }
 async function loadSuiteStatus() {
   if (!suitePeriod.value) return;
-  try {
-    suiteStatus.value = await api.get(`/year-end-closings/monthly-pnl/${suitePeriod.value.id}/status`);
-  } catch {
-    suiteStatus.value = null;
-  }
+  const [pnl, surcharge] = await Promise.all([
+    api.get<any>(`/year-end-closings/monthly-pnl/${suitePeriod.value.id}/status`).catch(() => null),
+    api.get<{ hasAccrued: boolean; voucher: any | null }>(`/tax/surcharges/${suitePeriod.value.id}/status`).catch(() => null),
+  ]);
+  suiteStatus.value = pnl;
+  suiteSurchargeStatus.value = surcharge;
 }
 async function openClosingSuite(period: Period) {
   suitePeriod.value = period;
@@ -112,6 +114,27 @@ async function handleAccrueSurcharges() {
     ElMessage.success(`附加税费计提凭证生成成功：${voucherNo}`);
     if (!suiteResult.value) suiteResult.value = {};
     suiteResult.value.taxVoucher = voucherNo;
+    await loadSuiteStatus();
+  } finally {
+    closingSuiteLoading.value = false;
+  }
+}
+async function handleCancelSuiteSurcharges() {
+  if (!suitePeriod.value) return;
+  let res: { value: string };
+  try {
+    res = await ElMessageBox.prompt("请输入撤销原因", "撤销附加税计提凭证", {
+      inputValidator: (v) => Boolean(v?.trim()) || "撤销原因不能为空",
+    });
+  } catch {
+    return;
+  }
+  closingSuiteLoading.value = true;
+  try {
+    const out = await api.post<any>(`/tax/surcharges/${suitePeriod.value.id}/cancel`, { reason: res.value });
+    if (suiteResult.value) suiteResult.value.taxVoucher = undefined;
+    ElMessage.success(`已撤销附加税计提凭证（${out.voidedVoucherNo ?? ""}）`);
+    await loadSuiteStatus();
   } finally {
     closingSuiteLoading.value = false;
   }
@@ -159,9 +182,14 @@ async function handleCancelSuiteMonthlyPnl() {
   }
 }
 function date(value: string | null) { return value ? value.slice(0, 10) : '-'; }
-function handleCheckRoute(path: string) {
+function handleCheckRoute(row: any) {
+  const period = checklistPeriod.value;
   checklistVisible.value = false;
-  router.push(path);
+  if (row?.code === "PROFIT_LOSS" && period) {
+    void openClosingSuite(period);
+    return;
+  }
+  router.push(row?.route || "/");
 }
 onMounted(load);
 </script>
@@ -232,11 +260,14 @@ onMounted(load);
             自动扫描当期增值税应交税额，按法定费率（城市维护建设税 7%、教育费附加 3%、地方教育附加 2%）自动生成计提凭证，计入「税金及附加」与「应交税费」。
           </p>
           <div style="display:flex; justify-content:space-between; align-items:center; margin-top: 12px;">
-            <span v-if="suiteResult?.taxVoucher" style="color: #67c23a; font-size: 13px;">
-              ✓ 已生成凭证：<strong>{{ suiteResult.taxVoucher }}</strong>
+            <span v-if="suiteSurchargeStatus?.hasAccrued || suiteResult?.taxVoucher" style="color: #67c23a; font-size: 13px;">
+              ✓ 已生成凭证：<strong>{{ suiteSurchargeStatus?.voucher?.voucherNo || suiteResult?.taxVoucher }}</strong>
             </span>
             <span v-else style="color: #909399; font-size: 13px;">尚未生成当期计提凭证</span>
-            <el-button type="primary" plain @click="handleAccrueSurcharges">立即计提附加税费</el-button>
+            <div style="display: flex; gap: 8px;">
+              <el-button v-if="suiteSurchargeStatus?.hasAccrued" type="danger" plain size="small" :loading="closingSuiteLoading" @click="handleCancelSuiteSurcharges">撤销计提</el-button>
+              <el-button type="primary" plain :disabled="suiteSurchargeStatus?.hasAccrued" @click="handleAccrueSurcharges">立即计提附加税费</el-button>
+            </div>
           </div>
         </el-card>
 
@@ -297,6 +328,6 @@ onMounted(load);
         <el-button type="primary" @click="closingSuiteVisible = false; inspect(suitePeriod!)">下一步：月结检查 →</el-button>
       </template>
     </el-dialog>
-    <el-drawer v-model="checklistVisible" :title="`${checklistPeriod?.periodCode ?? ''} 月结检查`" size="580px"><el-alert :type="checklist.ready?'success':'error'" :title="checklist.ready?'可以关账':'存在阻断项，暂不能关账'" :closable="false"/><el-table :data="checklist.checks" class="close-checks"><el-table-column prop="name" label="检查项目"/><el-table-column label="结果" width="90"><template #default="{row}"><el-tag :type="row.level==='PASS'?'success':row.level==='WARN'?'warning':'danger'">{{row.level==='PASS'?'通过':row.level==='WARN'?'提醒':'阻断'}}</el-tag></template></el-table-column><el-table-column prop="message" label="说明"/><el-table-column label="操作" width="90"><template #default="{row}"><el-button v-if="row.route&&row.level!=='PASS'" link type="primary" @click="handleCheckRoute(row.route)">处理 →</el-button></template></el-table-column></el-table><template #footer><el-button v-if="checklistPeriod" @click="inspect(checklistPeriod)">重新检查</el-button><el-button v-if="checklist.ready&&checklistPeriod" type="primary" @click="closePeriod(checklistPeriod)">确认关账</el-button></template></el-drawer>
+    <el-drawer v-model="checklistVisible" :title="`${checklistPeriod?.periodCode ?? ''} 月结检查`" size="580px"><el-alert :type="checklist.ready?'success':'error'" :title="checklist.ready?'可以关账':'存在阻断项，暂不能关账'" :closable="false"/><el-table :data="checklist.checks" class="close-checks"><el-table-column prop="name" label="检查项目"/><el-table-column label="结果" width="90"><template #default="{row}"><el-tag :type="row.level==='PASS'?'success':row.level==='WARN'?'warning':'danger'">{{row.level==='PASS'?'通过':row.level==='WARN'?'提醒':'阻断'}}</el-tag></template></el-table-column><el-table-column prop="message" label="说明"/><el-table-column label="操作" width="90"><template #default="{row}"><el-button v-if="row.route&&row.level!=='PASS'" link type="primary" @click="handleCheckRoute(row)">处理 →</el-button></template></el-table-column></el-table><template #footer><el-button v-if="checklistPeriod" @click="inspect(checklistPeriod)">重新检查</el-button><el-button v-if="checklist.ready&&checklistPeriod" type="primary" @click="closePeriod(checklistPeriod)">确认关账</el-button></template></el-drawer>
   </div>
 </template>

@@ -120,5 +120,25 @@ describe("SalaryService", () => {
     expect(createdVoucher.entries.create[1]).toMatchObject({ accountId: 1002, creditAmount: new Prisma.Decimal("8500") });
     expect(createdVoucher.entries.create[2]).toMatchObject({ accountId: 222116, creditAmount: new Prisma.Decimal("200") });
   });
+
+  it("cancels salary payment and voids its voucher and accounting events", async () => {
+    const voucherUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const eventUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const mockTx = {
+      accountingEvent: {
+        findMany: vi.fn().mockResolvedValue([
+          { id: 10, voucher: { id: 77, voucherNo: "2026-000077", status: 2, period: { id: 5, status: 0 } } },
+        ]),
+        updateMany: eventUpdateMany,
+      },
+      voucher: { updateMany: voucherUpdateMany },
+      auditLog: { create: vi.fn() },
+    };
+    const prisma = { $transaction: vi.fn(async (fn: any) => fn(mockTx)) } as any;
+    const res = await new SalaryService(prisma, periods).cancelPayment(5, "重算工资", { actorId: 1, role: "ADMIN" });
+    expect(res).toEqual({ periodId: 5, voidedVoucherId: 77, voidedVoucherNo: "2026-000077" });
+    expect(voucherUpdateMany).toHaveBeenCalled();
+    expect(eventUpdateMany).toHaveBeenCalled();
+  });
 });
 

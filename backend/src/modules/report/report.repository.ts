@@ -106,7 +106,7 @@ export class PrismaReportRepository implements ReportRepository {
           status: VOUCHER_STATUS.POSTED,
           deletedAt: null,
           periodId: { in: periodIds },
-          accountingEvents: { none: { eventType: "YEAR_END", deletedAt: null } },
+          accountingEvents: { none: { eventType: { in: ["YEAR_END", "MONTHLY_PNL"] }, deletedAt: null } },
         },
       },
       _sum: { debitAmount: true, creditAmount: true },
@@ -129,22 +129,30 @@ export class PrismaReportRepository implements ReportRepository {
         status: VOUCHER_STATUS.POSTED,
         deletedAt: null,
         periodId: { in: periodIds },
-        accountingEvents: { none: { eventType: "YEAR_END", deletedAt: null } },
+        accountingEvents: { none: { eventType: { in: ["YEAR_END", "MONTHLY_PNL"] }, deletedAt: null } },
       },
       select: { entries: { where: { deletedAt: null }, select: { accountId: true, debitAmount: true, creditAmount: true } } },
     });
     for (const voucher of vouchers) {
       const cashDebits = voucher.entries.filter((entry) => cashAccounts.has(entry.accountId)).reduce((sum, entry) => sum.plus(entry.debitAmount), new Prisma.Decimal(0));
       const cashCredits = voucher.entries.filter((entry) => cashAccounts.has(entry.accountId)).reduce((sum, entry) => sum.plus(entry.creditAmount), new Prisma.Decimal(0));
+      if (cashDebits.isZero() && cashCredits.isZero()) continue;
+      const netCash = cashDebits.minus(cashCredits);
       const nonCashDebits = voucher.entries.filter((entry) => !cashAccounts.has(entry.accountId) && !entry.debitAmount.isZero());
       const nonCashCredits = voucher.entries.filter((entry) => !cashAccounts.has(entry.accountId) && !entry.creditAmount.isZero());
       const totalNonCashCredits = nonCashCredits.reduce((sum, entry) => sum.plus(entry.creditAmount), new Prisma.Decimal(0));
       const totalNonCashDebits = nonCashDebits.reduce((sum, entry) => sum.plus(entry.debitAmount), new Prisma.Decimal(0));
-      if (!cashDebits.isZero() && !totalNonCashCredits.isZero()) {
-        for (const entry of nonCashCredits) this.addCashTotal(totals, entry.accountId, "inflow", cashDebits.mul(entry.creditAmount).div(totalNonCashCredits));
-      }
-      if (!cashCredits.isZero() && !totalNonCashDebits.isZero()) {
-        for (const entry of nonCashDebits) this.addCashTotal(totals, entry.accountId, "outflow", cashCredits.mul(entry.debitAmount).div(totalNonCashDebits));
+      const nonCashNet = totalNonCashCredits.minus(totalNonCashDebits);
+      if (netCash.equals(nonCashNet)) {
+        for (const entry of nonCashCredits) this.addCashTotal(totals, entry.accountId, "inflow", entry.creditAmount);
+        for (const entry of nonCashDebits) this.addCashTotal(totals, entry.accountId, "outflow", entry.debitAmount);
+      } else {
+        if (netCash.greaterThan(0) && !totalNonCashCredits.isZero()) {
+          for (const entry of nonCashCredits) this.addCashTotal(totals, entry.accountId, "inflow", netCash.mul(entry.creditAmount).div(totalNonCashCredits));
+        } else if (netCash.lessThan(0) && !totalNonCashDebits.isZero()) {
+          const netOut = netCash.abs();
+          for (const entry of nonCashDebits) this.addCashTotal(totals, entry.accountId, "outflow", netOut.mul(entry.debitAmount).div(totalNonCashDebits));
+        }
       }
     }
     return [...totals.entries()].map(([accountId, total]) => ({ accountId, inflow: total.inflow.toString(), outflow: total.outflow.toString() }));
@@ -235,6 +243,7 @@ export class PrismaReportRepository implements ReportRepository {
                       operator: true,
                       valueType: true,
                       direction: true,
+                      includeChildren: true,
                       account: { select: { id: true, code: true, name: true } },
                     },
                   },

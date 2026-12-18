@@ -1,9 +1,12 @@
 import ExcelJS from "exceljs";
 import { Prisma, type PrismaClient } from "../../generated/prisma/client.js";
 import { AppError } from "../../common/errors/app-error.js";
-import { EMPLOYEE_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
+import { ACCOUNTING_PERIOD_STATUS, EMPLOYEE_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { AccountingPeriodResolver } from "../accounting-period/accounting-period.types.js";
+import { canManageAccounting } from "../../common/auth/authorization.js";
+import type { AuthRole } from "../auth/auth.types.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
+import { softDeleteVoucherEvents, voidSourceManagedVoucher } from "../voucher/voucher-source-cleanup.helper.js";
 import type { EmployeeInput, SalaryAccounts, SalaryActor, SalaryItemInput, SalaryOverride } from "./salary.types.js";
 
 const ZERO = new Prisma.Decimal(0);
@@ -60,7 +63,17 @@ export class SalaryService {
     return this.prisma.$transaction(async tx => {
       const period = await tx.accountingPeriod.findUnique({ where: { id: periodId } }); if (!period) throw new AppError("ACCOUNTING_PERIOD_NOT_FOUND", "会计期间不存在", 404);
       await this.assertAccounts(tx, accounts);
-      const [employees, items] = await Promise.all([tx.employee.findMany({ where: { deletedAt: null, status: EMPLOYEE_STATUS.ACTIVE }, orderBy: { employeeNo: "asc" } }), tx.salaryItem.findMany({ where: { deletedAt: null, enabled: true }, orderBy: { sortOrder: "asc" } })]);
+      const [employees, items] = await Promise.all([
+        tx.employee.findMany({
+          where: {
+            deletedAt: null,
+            status: EMPLOYEE_STATUS.ACTIVE,
+            OR: [{ joinDate: null }, { joinDate: { lte: period.endDate } }],
+          },
+          orderBy: { employeeNo: "asc" },
+        }),
+        tx.salaryItem.findMany({ where: { deletedAt: null, enabled: true }, orderBy: { sortOrder: "asc" } }),
+      ]);
       const generated: unknown[] = []; let skipped = 0;
       for (const employee of employees) {
         const existing = await tx.salary.findFirst({ where: { employeeId: employee.id, periodId } });
@@ -86,7 +99,9 @@ export class SalaryService {
     if (salary.status !== VOUCHER_STATUS.POSTED) throw new AppError("SALARY_NOT_POSTED", "仅已记账工资可以撤销", 409);
     await this.periods.assertVoucherOperation(salary.periodId);
     return this.prisma.$transaction(async tx => {
-      await tx.voucher.update({ where: { id: salary.voucherId }, data: { status: VOUCHER_STATUS.VOID, voidById: actor.actorId, voidAt: new Date(), voidReason: trimmed } });
+      const now = new Date();
+      await tx.voucher.update({ where: { id: salary.voucherId }, data: { status: VOUCHER_STATUS.VOID, voidById: actor.actorId, voidAt: now, voidReason: trimmed } });
+      await softDeleteVoucherEvents(tx, salary.voucherId, { now });
       const row = await tx.salary.update({ where: { id }, data: { status: VOUCHER_STATUS.VOID } });
       await this.audit(tx, actor.actorId, "UPDATE", "Salary", id, { from: VOUCHER_STATUS.POSTED, to: VOUCHER_STATUS.VOID, reason: trimmed });
       return row;
@@ -153,19 +168,22 @@ export class SalaryService {
 
   async pay(
     periodId: number,
-    input: { payableAccountId: number; bankAccountId: number; taxPayableAccountId?: number | undefined; paymentDate?: string | undefined },
+    input: { payableAccountId: number; bankAccountId: number; taxPayableAccountId?: number | undefined; paymentDate?: string | undefined; bankTransactionId?: number | undefined },
     actor: SalaryActor,
   ) {
     if (!["ADMIN", "FINANCE_MANAGER", "CASHIER"].includes(actor.role)) {
       throw new AppError("FORBIDDEN", "仅出纳、财务主管或管理员可以发放工资并生成付款凭证", 403);
     }
     const paymentDate = input.paymentDate ? this.date(input.paymentDate) : null;
-    if (paymentDate) await this.periods.resolveOpenPeriod(paymentDate);
-    else await this.periods.assertVoucherOperation(periodId);
+    const resolvedPaymentPeriod = paymentDate ? await this.periods.resolveOpenPeriod(paymentDate) : null;
+    if (!paymentDate) await this.periods.assertVoucherOperation(periodId);
 
     return this.prisma.$transaction(async (tx) => {
       const period = await tx.accountingPeriod.findUnique({ where: { id: periodId } });
       if (!period) throw new AppError("ACCOUNTING_PERIOD_NOT_FOUND", "会计期间不存在", 404);
+      const voucherPeriod = resolvedPaymentPeriod
+        ? ((await tx.accountingPeriod.findUnique({ where: { id: resolvedPaymentPeriod.id } })) ?? period)
+        : period;
 
       const existingEvents = await tx.accountingEvent.findMany({
         where: { eventType: "SALARY_PAYMENT", sourceType: "AccountingPeriod", sourceId: periodId, deletedAt: null },
@@ -173,7 +191,7 @@ export class SalaryService {
       });
       const activeEvent = existingEvents.find((ev) => ev.voucher?.status !== VOUCHER_STATUS.VOID);
       if (activeEvent) {
-        throw new AppError("SALARY_ALREADY_PAID", `本期间已生成工资发放凭证（${activeEvent.voucher?.voucherNo ?? ""}），如需重发请先作废原凭证`, 409);
+        throw new AppError("SALARY_ALREADY_PAID", `本期间已生成工资发放凭证（${activeEvent.voucher?.voucherNo ?? ""}），如需重发请先撤销原发放凭证`, 409);
       }
 
       const salaries = await tx.salary.findMany({
@@ -192,13 +210,46 @@ export class SalaryService {
       }
       const validAccounts = await tx.account.findMany({
         where: { id: { in: accountIds }, deletedAt: null, isEnabled: true, isLeaf: true },
-        select: { id: true },
+        select: { id: true, code: true },
       });
       if (validAccounts.length !== accountIds.length) {
         throw new AppError("ACCOUNT_NOT_POSTABLE", "所选会计科目不存在、未启用或不是末级科目", 400);
       }
+      const bankAcc = validAccounts.find((a: { id: number; code?: string }) => a.id === input.bankAccountId);
+      if (bankAcc?.code) {
+        if (input.bankTransactionId && !bankAcc.code.startsWith("1002")) {
+          throw new AppError("INVALID_BANK_ACCOUNT", "绑定银行流水时付款银行科目必须是 1002 银行存款末级科目", 400);
+        }
+        if (!/^(1001|1002|1012)/.test(bankAcc.code)) {
+          throw new AppError("INVALID_BANK_ACCOUNT", "付款银行科目必须是库存现金、银行存款或其他货币资金末级科目", 400);
+        }
+      }
 
-      const voucherDate = paymentDate ?? period.endDate;
+      if (input.bankTransactionId) {
+        if (typeof tx.$queryRaw === "function") {
+          await tx.$queryRaw`SELECT id FROM bank_transactions WHERE id = ${input.bankTransactionId} AND deleted_at IS NULL FOR UPDATE`;
+        }
+        const bankTx = await tx.bankTransaction.findFirst({
+          where: {
+            id: input.bankTransactionId,
+            deletedAt: null,
+            voucherId: null,
+            reimbursementPayment: null,
+            taxPayment: null,
+            receivableSettlement: null,
+            payableSettlement: null,
+          },
+        });
+        if (!bankTx) throw new AppError("BANK_TRANSACTION_UNAVAILABLE", "银行流水不存在、已入账或已被其他业务使用", 409);
+        if (!bankTx.amount.abs().equals(totalNet)) {
+          throw new AppError("BANK_AMOUNT_MISMATCH", `银行流水金额（${bankTx.amount.abs().toString()}）必须等于本期实发工资总额（${totalNet.toString()}）`, 409);
+        }
+        if (bankTx.amount.greaterThan(0)) {
+          throw new AppError("BANK_DIRECTION_MISMATCH", "工资发放只能绑定银行付款（支出）流水", 409);
+        }
+      }
+
+      const voucherDate = paymentDate ?? voucherPeriod.endDate;
       const summary = `发放${period.periodCode}员工工资`;
       const entries: Array<{ lineNo: number; accountId: number; summary: string; debitAmount: Prisma.Decimal; creditAmount: Prisma.Decimal }> = [
         { lineNo: 1, accountId: input.payableAccountId, summary, debitAmount: totalDebit, creditAmount: ZERO },
@@ -210,15 +261,15 @@ export class SalaryService {
         entries.push({ lineNo: entries.length + 1, accountId: input.taxPayableAccountId, summary: `结转${period.periodCode}代扣员工个税`, debitAmount: ZERO, creditAmount: totalTax });
       }
 
-      const sequence = await getNextVoucherNumber(tx, period.year);
+      const sequence = await getNextVoucherNumber(tx, voucherPeriod.year);
       const voucher = await tx.voucher.create({
         data: {
           ...sequence,
-          fiscalYear: period.year,
-          fiscalPeriod: period.month,
+          fiscalYear: voucherPeriod.year,
+          fiscalPeriod: voucherPeriod.month,
           voucherDate,
           postingDate: voucherDate,
-          periodId: period.id,
+          periodId: voucherPeriod.id,
           summary,
           sourceType: "MANUAL",
           category: "PAYMENT",
@@ -236,8 +287,53 @@ export class SalaryService {
       await tx.accountingEvent.create({
         data: { eventType: "SALARY_PAYMENT", sourceType: "AccountingPeriod", sourceId: periodId, voucherId: voucher.id, description: summary, createdById: actor.actorId },
       });
-      await this.audit(tx, actor.actorId, "CREATE", "SalaryPayment", periodId, { voucherId: voucher.id, voucherNo: voucher.voucherNo, totalNet: totalNet.toString(), totalTax: totalTax.toString() });
+      if (input.bankTransactionId) {
+        await tx.bankTransaction.update({ where: { id: input.bankTransactionId }, data: { voucherId: voucher.id } });
+        if (typeof (tx as any).voucherSource?.create === "function") {
+          await (tx as any).voucherSource.create({ data: { voucherId: voucher.id, bankTransactionId: input.bankTransactionId } });
+        }
+      }
+      await this.audit(tx, actor.actorId, "CREATE", "SalaryPayment", periodId, { voucherId: voucher.id, voucherNo: voucher.voucherNo, totalNet: totalNet.toString(), totalTax: totalTax.toString(), bankTransactionId: input.bankTransactionId ?? null });
       return voucher;
+    });
+  }
+
+  async getPaymentStatus(periodId: number) {
+    const events = await this.prisma.accountingEvent.findMany({
+      where: { eventType: "SALARY_PAYMENT", sourceType: "AccountingPeriod", sourceId: periodId, deletedAt: null },
+      include: { voucher: { select: { id: true, voucherNo: true, status: true, totalDebit: true, voucherDate: true } } },
+      orderBy: { id: "desc" },
+    });
+    const active = events.find((e) => e.voucher && e.voucher.status !== VOUCHER_STATUS.VOID);
+    return {
+      hasPaid: Boolean(active),
+      voucher: active?.voucher ?? null,
+    };
+  }
+
+  async cancelPayment(periodId: number, reason: string, actor: SalaryActor) {
+    if (!canManageAccounting(actor.role as AuthRole)) {
+      throw new AppError("FORBIDDEN", "仅财务主管或管理员可以撤销工资发放凭证", 403);
+    }
+    const trimmed = reason.trim();
+    if (!trimmed || trimmed.length > 500) {
+      throw new AppError("INVALID_VOID_REASON", "撤销原因不能为空且不能超过500字", 400);
+    }
+    return this.prisma.$transaction(async (tx) => {
+      const events = await tx.accountingEvent.findMany({
+        where: { eventType: "SALARY_PAYMENT", sourceType: "AccountingPeriod", sourceId: periodId, deletedAt: null },
+        include: { voucher: { include: { period: { select: { id: true, status: true } } } } },
+      });
+      const active = events.find((e) => e.voucher && e.voucher.status !== VOUCHER_STATUS.VOID);
+      if (!active || !active.voucher) {
+        throw new AppError("SALARY_PAYMENT_NOT_FOUND", "当前期间未找到有效工资发放凭证", 404);
+      }
+      if (active.voucher.period && active.voucher.period.status !== ACCOUNTING_PERIOD_STATUS.OPEN) {
+        throw new AppError("PERIOD_CLOSED", "发放凭证所属会计期间已关账，请先反关账", 409);
+      }
+      await voidSourceManagedVoucher(tx, active.voucher.id, actor.actorId, trimmed, { eventType: "SALARY_PAYMENT" });
+      await this.audit(tx, actor.actorId, "UPDATE", "SalaryPayment", periodId, { voidedVoucherId: active.voucher.id, voidedVoucherNo: active.voucher.voucherNo, reason: trimmed });
+      return { periodId, voidedVoucherId: active.voucher.id, voidedVoucherNo: active.voucher.voucherNo };
     });
   }
 

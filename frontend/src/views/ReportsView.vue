@@ -114,6 +114,8 @@ function goToLedger(accountId: number) {
 const balanceSheetStatus = computed(() => {
   if (!report.value || !report.value.lines) return null;
   const isBalanceSheet =
+    report.value.template?.type === "BALANCE_SHEET" ||
+    report.value.template?.code === "BALANCE_SHEET_CN_ASBE_V1" ||
     report.value.template?.code === "balance-sheet" ||
     report.value.template?.name?.includes("资产负债表") ||
     report.value.lines.some((l: any) => l.reportItem?.itemCode === "TOTAL_ASSETS");

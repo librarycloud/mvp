@@ -4,6 +4,7 @@ import { canManageAccounting } from "../../common/auth/authorization.js";
 import { FIXED_ASSET_STATUS, POSTING_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { AccountingPeriodResolver } from "../accounting-period/accounting-period.types.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
+import { softDeleteVoucherEvents } from "../voucher/voucher-source-cleanup.helper.js";
 import { calculateMonthlyDepreciation } from "./depreciation-calculator.js";
 import type { DepreciationAccounts, DepreciationActor } from "./depreciation.types.js";
 
@@ -21,6 +22,7 @@ export class DepreciationService {
     return this.prisma.depreciationRecord.findMany({
       where: {
         deletedAt: null,
+        asset: { category: { not: "DEFERRED_EXPENSE" } },
         ...(periodId ? { periodId } : {}),
       },
       include: { asset: true, period: true, voucher: true },
@@ -98,52 +100,69 @@ export class DepreciationService {
 
   async cancel(id: number, reason: string, actor: DepreciationActor) {
     this.admin(actor);
-    if (!reason.trim()) throw new AppError("VOID_REASON_REQUIRED", "撤销折旧必须填写原因", 400);
-
-    const record = await this.prisma.depreciationRecord.findFirst({
-      where: { id, deletedAt: null },
-      include: { asset: true },
-    });
-    if (!record) throw new AppError("DEPRECIATION_NOT_FOUND", "折旧记录不存在", 404);
-
-    await this.periods.assertVoucherOperation(record.periodId);
-
-    if (record.status !== POSTING_STATUS.POSTED || !record.voucherId) {
-      throw new AppError("DEPRECIATION_NOT_POSTED", "折旧记录不是已计提状态", 409);
-    }
+    const trimmed = reason.trim();
+    if (!trimmed) throw new AppError("VOID_REASON_REQUIRED", "撤销折旧必须填写原因", 400);
 
     return this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM depreciation_records WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      }
+      const record = await tx.depreciationRecord.findFirst({
+        where: { id, deletedAt: null },
+        include: { asset: true },
+      });
+      if (!record) throw new AppError("DEPRECIATION_NOT_FOUND", "折旧记录不存在", 404);
+
+      await this.periods.assertVoucherOperation(record.periodId);
+
+      if (record.status !== POSTING_STATUS.POSTED || !record.voucherId) {
+        throw new AppError("DEPRECIATION_NOT_POSTED", "折旧记录不是已计提状态", 409);
+      }
+
+      const updatedRecord = await tx.depreciationRecord.updateMany({
+        where: { id, status: POSTING_STATUS.POSTED, deletedAt: null },
+        data: { status: VOUCHER_STATUS.VOID },
+      });
+      if (updatedRecord.count !== 1) {
+        throw new AppError("DEPRECIATION_STATE_CONFLICT", "折旧记录状态已发生变化", 409);
+      }
+
+      const now = new Date();
       await tx.voucher.update({
-        where: { id: record.voucherId! },
+        where: { id: record.voucherId },
         data: {
           status: VOUCHER_STATUS.VOID,
           voidById: actor.actorId,
-          voidAt: new Date(),
-          voidReason: reason.trim(),
+          voidAt: now,
+          voidReason: trimmed,
         },
       });
+      await softDeleteVoucherEvents(tx, record.voucherId, { now });
 
       const accumulated = Prisma.Decimal.max(
         ZERO,
         record.asset.accumulatedDepreciation.minus(record.amount),
       );
+      const nextStatus =
+        record.asset.status === FIXED_ASSET_STATUS.DISCARDED &&
+        record.asset.originalValue.minus(accumulated).greaterThan(0)
+          ? FIXED_ASSET_STATUS.ACTIVE
+          : record.asset.status;
       await tx.fixedAsset.update({
         where: { id: record.assetId },
         data: {
           accumulatedDepreciation: accumulated,
           netValue: record.asset.originalValue.minus(accumulated),
+          status: nextStatus,
         },
       });
 
-      const result = await tx.depreciationRecord.update({
-        where: { id },
-        data: { status: VOUCHER_STATUS.VOID },
-      });
+      const result = await tx.depreciationRecord.findFirstOrThrow({ where: { id } });
 
       await this.audit(tx, actor.actorId, "UPDATE", id, {
         from: POSTING_STATUS.POSTED,
         to: POSTING_STATUS.VOID,
-        reason: reason.trim(),
+        reason: trimmed,
       });
 
       return result;

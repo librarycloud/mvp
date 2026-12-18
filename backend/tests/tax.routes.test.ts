@@ -33,7 +33,10 @@ describe("tax declaration routes", () => {
       inspectRisks: noop,
       declare: noop,
       pay: noop,
+      cancelPayment: noop,
       accrueSurcharges: noop,
+      surchargeStatus: noop,
+      cancelSurcharges: noop,
     } as unknown as TaxController;
 
     await app.register(taxRoutes, { prefix: "/api/v1/tax", controller });

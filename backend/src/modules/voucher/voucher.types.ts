@@ -40,6 +40,7 @@ export interface VoucherMutationRecord {
   id: number;
   voucherNo: string;
   sequenceNo?: number;
+  sourceType?: string;
   status: number;
   createdById: number;
   summary: string;

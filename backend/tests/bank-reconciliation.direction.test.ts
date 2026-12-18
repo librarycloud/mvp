@@ -230,3 +230,33 @@ describe("BankReconciliationService getSuggestedBalances", () => {
   });
 });
 
+describe("BankReconciliationService unmatch", () => {
+  it("preserves bankTransaction.voucherId when unmatching a BUSINESS or bank-generated voucher match", async () => {
+    const bankUpdateMany = vi.fn();
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      bankReconciliation: { findFirst: vi.fn().mockResolvedValue({ status: 0 }) },
+      bankReconciliationMatch: { update: vi.fn().mockResolvedValue({}) },
+      accountingEvent: { findFirst: vi.fn().mockResolvedValue({ id: 99 }) },
+      bankTransaction: { updateMany: bankUpdateMany },
+      auditLog: { create: vi.fn().mockResolvedValue({ id: 1 }) },
+    };
+    const prisma: any = {
+      bankReconciliationMatch: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: 12,
+          reconciliationId: 7,
+          bankTransactionId: 55,
+          matchType: "BUSINESS",
+          reconciliation: { status: 0 },
+          voucherEntry: { voucherId: 154 },
+        }),
+      },
+      $transaction: vi.fn(async (work: any) => work(tx)),
+    };
+    const service = new BankReconciliationService(prisma);
+    await service.unmatch(12, { actorId: 1, role: "ADMIN" });
+    expect(bankUpdateMany).not.toHaveBeenCalled();
+  });
+});
+

@@ -12,6 +12,7 @@ import {
   BankTransactionQuerySchema,
   BankTransactionSchema,
   BankGenerateVoucherBodySchema,
+  BankCancelVoucherBodySchema,
 } from "./dto/bank-transaction.dto.js";
 
 const success = <T extends TSchema>(data: T) =>
@@ -146,5 +147,17 @@ export async function bankTransactionRoutes(
       body: BankGenerateVoucherBodySchema,
     },
     handler: options.controller.generateVoucher,
+  });
+
+  app.post("/:id/cancel-voucher", {
+    preHandler: manageConfig,
+    schema: {
+      tags: ["银行流水"],
+      summary: "撤销银行流水生成的记账凭证并恢复流水为未入账",
+      security: [{ bearerAuth: [] }],
+      params: BankTransactionParamsSchema,
+      body: BankCancelVoucherBodySchema,
+    },
+    handler: options.controller.cancelVoucher,
   });
 }

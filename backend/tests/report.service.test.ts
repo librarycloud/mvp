@@ -379,4 +379,24 @@ describe("ReportService", () => {
       amount: "120.00",
     });
   });
+
+  it("aggregates descendant accounts in drillDown and YEAR_TO_DATE movement columns", async () => {
+    const repository = new FakeReportRepository();
+    repository.accounts = [
+      { id: 101, code: "6001", parentId: null, normalDirection: "CREDIT" },
+      { id: 1011, code: "600101", parentId: 101, normalDirection: "CREDIT" },
+      { id: 102, code: "6401", parentId: null, normalDirection: "DEBIT" },
+    ];
+    repository.template!.items[0]!.mappings = [
+      { accountId: 101, operator: "ADD", valueType: "YEAR_TO_DATE_CREDIT", direction: "CREDIT", includeChildren: true },
+    ];
+    repository.aggregateEntries = async (start) => {
+      if (start.getMonth() === 0) return [{ accountId: 1011, debit: "0", credit: "550" }];
+      return [{ accountId: 1011, debit: "0", credit: "100" }];
+    };
+    const service = new ReportService(repository);
+    await service.generateIncomeStatement({ periodType: "MONTH", fiscalYear: 2026, period: 7 }, 1);
+    const drill = await service.drillDown(201, 11);
+    expect(drill.contributingAccounts[0]?.amount).toBe("550.00");
+  });
 });

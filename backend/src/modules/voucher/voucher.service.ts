@@ -143,6 +143,13 @@ export class VoucherService {
     }
     if (this.periodResolver && current.periodId) await this.periodResolver.assertVoucherOperation(current.periodId);
     await this.assertDirectStatusChangeAllowed(current.id);
+    if (current.sourceType && current.sourceType !== "MANUAL") {
+      throw new AppError("SOURCE_MANAGED_VOUCHER_RESTORE_FORBIDDEN", "来源模块生成的凭证不可直接恢复为手工草稿", 409);
+    }
+    const historicalEvent = await this.repository.findHistoricalSourceEvent?.(current.id);
+    if (historicalEvent) {
+      throw new AppError("SOURCE_MANAGED_VOUCHER_RESTORE_FORBIDDEN", "曾由业务模块生成的凭证不可恢复为手工草稿，请在原业务模块重新操作", 409);
+    }
     return this.repository.changeStatus(current, VOUCHER_STATUS.DRAFT, actor);
   }
 
@@ -326,9 +333,47 @@ export class VoucherService {
   private async assertDirectStatusChangeAllowed(id: number): Promise<void> {
     const source = await this.repository.findManagedSource?.(id);
     if (!source) return;
+    const eventLabelMap: Record<string, string> = {
+      BANK_TRANSACTION_VOUCHER_GENERATED: "银行流水",
+      INVOICE_VOUCHER_GENERATED: "电子发票",
+      REIMBURSEMENT_PAYMENT: "费用报销",
+      SALARY: "工资计提",
+      SALARY_PAYMENT: "工资发放",
+      DEPRECIATION: "固定资产折旧",
+      DEFERRED_EXPENSE_AMORTIZATION: "待摊费用摊销",
+      FIXED_ASSET_DISPOSAL: "固定资产处置",
+      TAX_SURCHARGE_ACCRUAL: "附加税费计提",
+      TAX_PAYMENT: "税款缴纳",
+      RECEIPT: "应收核销",
+      PAYMENT: "应付核销",
+      MONTHLY_PNL: "月度损益结转",
+      YEAR_END: "年度结转",
+    };
+    const sourceLabelMap: Record<string, string> = {
+      BankTransaction: "银行流水",
+      Invoice: "电子发票",
+      Reimbursement: "费用报销",
+      Salary: "薪酬管理",
+      FixedAsset: "固定资产折旧",
+      DepreciationRecord: "固定资产折旧",
+      FixedAssetDisposal: "固定资产处置",
+      DeferredExpense: "待摊费用",
+      TaxPayment: "税款缴纳",
+      AccountingPeriod: "税务/期末结转",
+      ReceivableSettlement: "应收核销",
+      PayableSettlement: "应付核销",
+      MonthlyPnlClosing: "月度损益结转",
+      YearEndClosing: "年度结转",
+    };
+    const moduleLabel =
+      eventLabelMap[source.eventType] ||
+      (source.sourceType && sourceLabelMap[source.sourceType]) ||
+      source.sourceType ||
+      source.eventType;
+    const descPart = source.description ? `（${source.description}）` : "";
     throw new AppError(
       "SOURCE_MANAGED_VOUCHER",
-      `该凭证由${source.sourceType ?? source.eventType}自动生成，请在对应业务模块执行撤销`,
+      `该凭证由【${moduleLabel}】自动生成${descPart}，请在对应业务模块执行撤销`,
       409,
       source,
     );

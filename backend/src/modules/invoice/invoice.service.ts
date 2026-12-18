@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { AppError } from "../../common/errors/app-error.js";
+import { canManageAccounting } from "../../common/auth/authorization.js";
+import type { AuthRole } from "../auth/auth.types.js";
 import { ACCOUNTING_PERIOD_STATUS, INVOICE_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { FileStorage } from "../../infrastructure/storage/file-storage.js";
 import type { InvoiceRepository } from "./invoice.repository.js";
@@ -500,6 +502,131 @@ export class InvoiceService {
       });
 
       return voucher;
+    });
+  }
+
+  async cancelVoucher(
+    invoiceId: number,
+    reason: string,
+    actor: { actorId: number; role: AuthRole },
+  ) {
+    if (!canManageAccounting(actor.role)) {
+      throw new AppError("FORBIDDEN", "仅财务管理员或会计可以撤销发票生成的凭证", 403);
+    }
+    const trimmed = reason.trim();
+    if (!trimmed || trimmed.length > 500) {
+      throw new AppError("INVALID_VOID_REASON", "作废原因不能为空且不能超过500字", 400);
+    }
+    const prisma = this.database();
+    return prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM invoices WHERE id = ${invoiceId} AND deleted_at IS NULL FOR UPDATE`;
+      }
+      const invoice = await tx.invoice.findFirst({
+        where: { id: invoiceId, deletedAt: null },
+        select: { id: true, invoiceNumber: true, reimbursementId: true, voucherId: true },
+      });
+      if (!invoice) throw new AppError("INVOICE_NOT_FOUND", "电子发票不存在", 404);
+      if (invoice.reimbursementId) {
+        throw new AppError("INVOICE_REIMBURSEMENT_MANAGED", "该发票正由报销单管理，请在费用报销模块取消付款", 409);
+      }
+      if (!invoice.voucherId) {
+        throw new AppError("INVOICE_HAS_NO_VOUCHER", "该发票尚未关联记账凭证", 409);
+      }
+
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM vouchers WHERE id = ${invoice.voucherId} AND deleted_at IS NULL FOR UPDATE`;
+      }
+      const voucher = await tx.voucher.findFirst({
+        where: { id: invoice.voucherId, deletedAt: null },
+        select: { id: true, voucherNo: true, status: true, sourceType: true, periodId: true },
+      });
+      if (!voucher) {
+        throw new AppError("VOUCHER_NOT_FOUND", "关联凭证不存在", 404);
+      }
+      if (voucher.status === VOUCHER_STATUS.VOID) {
+        throw new AppError("VOUCHER_ALREADY_VOID", "关联凭证已作废", 409);
+      }
+
+      const generatedEvent = await tx.accountingEvent.findFirst({
+        where: {
+          voucherId: voucher.id,
+          eventType: "INVOICE_VOUCHER_GENERATED",
+          sourceType: "Invoice",
+          sourceId: invoiceId,
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (!generatedEvent || voucher.sourceType !== "INVOICE") {
+        throw new AppError("VOUCHER_NOT_INVOICE_GENERATED", "该凭证并非由本发票自动生成，请使用“解除关联”或在原生成模块撤销", 409);
+      }
+
+      const period = await tx.accountingPeriod.findFirst({
+        where: { id: voucher.periodId, deletedAt: null },
+        select: { status: true },
+      });
+      if (period && period.status !== ACCOUNTING_PERIOD_STATUS.OPEN) {
+        throw new AppError("ACCOUNTING_PERIOD_CLOSED", "凭证所属会计期间已关账，无法撤销", 409);
+      }
+
+      const now = new Date();
+      const updatedVoucher = await tx.voucher.updateMany({
+        where: { id: voucher.id, status: voucher.status, deletedAt: null },
+        data: {
+          status: VOUCHER_STATUS.VOID,
+          voidById: actor.actorId,
+          voidAt: now,
+          voidReason: trimmed,
+        },
+      });
+      if (updatedVoucher.count !== 1) {
+        throw new AppError("VOUCHER_STATE_CONFLICT", "凭证状态已发生变化", 409);
+      }
+
+      await tx.accountingEvent.updateMany({
+        where: {
+          voucherId: voucher.id,
+          sourceType: "Invoice",
+          sourceId: invoiceId,
+          deletedAt: null,
+        },
+        data: { deletedAt: now },
+      });
+
+      await tx.voucherSource.updateMany({
+        where: { voucherId: voucher.id, invoiceId, deletedAt: null },
+        data: { deletedAt: now },
+      });
+
+      const replacement = await tx.voucherSource.findFirst({
+        where: { invoiceId, deletedAt: null, voucher: { deletedAt: null, status: { not: VOUCHER_STATUS.VOID } } },
+        select: { voucherId: true },
+        orderBy: { createdAt: "asc" },
+      });
+      await tx.invoice.update({
+        where: { id: invoiceId },
+        data: { voucherId: replacement?.voucherId ?? null },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.actorId,
+          action: "UPDATE",
+          resourceType: "Invoice",
+          resourceId: invoiceId,
+          description: `撤销发票自动生成凭证【${voucher.voucherNo}】`,
+          beforeData: { voucherId: voucher.id, voucherNo: voucher.voucherNo },
+          afterData: { voucherId: replacement?.voucherId ?? null, reason: trimmed },
+        },
+      });
+
+      return {
+        invoiceId,
+        voidedVoucherId: voucher.id,
+        voidedVoucherNo: voucher.voucherNo,
+        status: "CANCELLED" as const,
+      };
     });
   }
 }

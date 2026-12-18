@@ -141,6 +141,65 @@ describe("BankTransactionService", () => {
     const voucher = await service.generateVoucher(1, 1122, "收到客户货款", { actorId: 1, role: "CASHIER" });
     expect(voucher).toEqual(createdVoucher);
   });
+
+  it("cancels a standalone bank transaction voucher and resets transaction to unposted", async () => {
+    const updates: any[] = [];
+    const tx = {
+      $queryRaw: async () => [],
+      bankTransaction: {
+        findFirst: async () => ({
+          id: 1,
+          voucherId: 154,
+          voucher: { id: 154, voucherNo: "2026-000154", status: 2, periodId: 10, sourceType: "BANK_TRANSACTION" },
+          reimbursementPayment: null,
+          taxPayment: null,
+          receivableSettlement: null,
+          payableSettlement: null,
+          reconciliationMatches: [],
+        }),
+        update: async (args: any) => { updates.push({ type: "bank", args }); },
+      },
+      accountingPeriod: { findFirst: async () => ({ id: 10, periodCode: "2026-10", status: 0 }) },
+      accountingEvent: {
+        findFirst: async () => ({ id: 9 }),
+        updateMany: async (args: any) => { updates.push({ type: "event", args }); },
+      },
+      voucher: { update: async (args: any) => { updates.push({ type: "voucher", args }); } },
+      voucherSource: { updateMany: async (args: any) => { updates.push({ type: "source", args }); } },
+      auditLog: { create: async () => {} },
+    };
+    const prisma = { $transaction: async (work: any) => work(tx) } as any;
+    const service = new BankTransactionService(new FakeBankTransactionRepository(), new BankFileParser(), new MemoryFileStorage(), undefined, undefined, undefined, prisma);
+
+    const res = await service.cancelVoucher(1, "与报销重复记账", { actorId: 1, role: "ADMIN" });
+    expect(res).toEqual({ transactionId: 1, voucherId: 154, voucherNo: "2026-000154", voidedVoucher: true });
+    expect(updates.find((u) => u.type === "voucher")?.args.data.status).toBe(3);
+    expect(updates.find((u) => u.type === "bank")?.args.data.voucherId).toBeNull();
+  });
+
+  it("refuses cancelling bank voucher when bound to a reimbursement payment", async () => {
+    const tx = {
+      $queryRaw: async () => [],
+      bankTransaction: {
+        findFirst: async () => ({
+          id: 2,
+          voucherId: 155,
+          voucher: { id: 155, voucherNo: "2026-000155", status: 2, periodId: 10, sourceType: "MANUAL" },
+          reimbursementPayment: { id: 8, reimbursementNo: "BX-001" },
+          taxPayment: null,
+          receivableSettlement: null,
+          payableSettlement: null,
+          reconciliationMatches: [],
+        }),
+      },
+    };
+    const prisma = { $transaction: async (work: any) => work(tx) } as any;
+    const service = new BankTransactionService(new FakeBankTransactionRepository(), new BankFileParser(), new MemoryFileStorage(), undefined, undefined, undefined, prisma);
+
+    await expect(service.cancelVoucher(2, "误操作", { actorId: 1, role: "ADMIN" })).rejects.toMatchObject({
+      code: "BANK_TRANSACTION_REIMBURSEMENT_MANAGED",
+    });
+  });
 });
 
 

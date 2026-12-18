@@ -66,6 +66,12 @@ export class InvoiceController {
     sendSuccess(reply, await this.service.linkVoucher(request.params.id, request.body.voucherId, Number(request.user.sub)), "凭证关联成功");
   unlinkVoucher = async (request: FastifyRequest<{ Params: { id: number; voucherId: number } }>, reply: FastifyReply) =>
     sendSuccess(reply, await this.service.unlinkVoucher(request.params.id, request.params.voucherId, Number(request.user.sub)), "凭证关联已解除");
+  cancelVoucher = async (request: FastifyRequest<{ Params: InvoiceParams; Body: { reason: string } }>, reply: FastifyReply) =>
+    sendSuccess(
+      reply,
+      await this.service.cancelVoucher(request.params.id, request.body.reason, { actorId: Number(request.user.sub), role: request.user.role }),
+      "已作废原凭证并清除发票入账关联",
+    );
   generateVoucher = async (
     request: FastifyRequest<{
       Params: InvoiceParams;

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { ElMessage } from "element-plus";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { api } from "../utils/api";
 import { currentBusinessMonthStart, formatBusinessDate, todayBusinessDate } from "../utils/date";
 import { exportToCsv } from "../utils/export";
@@ -16,6 +16,7 @@ interface AccountOption {
 }
 
 type LedgerMode = "general" | "detail" | "balances" | "trial" | "auxiliary";
+const route = useRoute();
 const router = useRouter();
 const accounts = ref<AccountOption[]>([]);
 const dimensions = ref<any[]>([]);
@@ -199,7 +200,32 @@ function balanceText(balance: { direction: "DEBIT" | "CREDIT" | null; amount: st
   return balance.amount;
 }
 
-onMounted(loadAccounts);
+onMounted(async () => {
+  await loadAccounts();
+  let shouldQuery = false;
+  const qMode = String(route.query.mode ?? "");
+  if (["general", "detail", "balances", "trial", "auxiliary"].includes(qMode)) {
+    mode.value = qMode as LedgerMode;
+  } else if (route.query.accountId) {
+    mode.value = "detail";
+  }
+  if (route.query.accountId) {
+    const qAcc = Number(route.query.accountId);
+    if (Number.isInteger(qAcc) && qAcc > 0) {
+      accountId.value = qAcc;
+      shouldQuery = true;
+    }
+  }
+  if (typeof route.query.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(route.query.startDate)) {
+    startDate.value = route.query.startDate;
+  }
+  if (typeof route.query.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(route.query.endDate)) {
+    endDate.value = route.query.endDate;
+  }
+  if (shouldQuery) {
+    await query();
+  }
+});
 </script>
 
 <template>

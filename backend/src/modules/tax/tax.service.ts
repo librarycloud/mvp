@@ -1,9 +1,12 @@
 import { Prisma, type PrismaClient, type ReportPeriodType, type TaxDeclarationType } from "../../generated/prisma/client.js";
 import ExcelJS from "exceljs";
 import { AppError } from "../../common/errors/app-error.js";
-import { VOUCHER_STATUS } from "../../common/status-codes.js";
+import { ACCOUNTING_PERIOD_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { AccountingPeriodResolver } from "../accounting-period/accounting-period.types.js";
+import { canManageAccounting } from "../../common/auth/authorization.js";
+import type { AuthRole } from "../auth/auth.types.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
+import { assertAndCleanVoucherReconciliation, softDeleteVoucherEvents, voidSourceManagedVoucher } from "../voucher/voucher-source-cleanup.helper.js";
 import type { TaxPeriodQuery } from "./dto/tax.dto.js";
 
 const ZERO = new Prisma.Decimal(0);
@@ -218,7 +221,7 @@ export class TaxService {
     };
   }
 
-  async pay(id: number, input: { amount: string; paymentDate: string; paymentReference?: string; bankTransactionId?: number }, actorId: number) {
+  async pay(id: number, input: { amount: string; paymentDate: string; paymentReference?: string; bankTransactionId?: number; bankAccountId?: number }, actorId: number) {
     if (!/^\d{1,15}(?:\.\d{1,4})?$/.test(input.amount)) throw new AppError("INVALID_TAX_PAYMENT", "税款金额格式无效", 400);
     const amount = new Prisma.Decimal(input.amount);
     if (amount.lessThanOrEqualTo(ZERO)) throw new AppError("INVALID_TAX_PAYMENT", "税款金额必须大于零", 400);
@@ -233,29 +236,58 @@ export class TaxService {
       if (alreadyPaid.plus(amount).greaterThan(declaration.declaredAmount)) throw new AppError("TAX_PAYMENT_EXCEEDED", "缴款金额不能超过申报应缴金额", 400);
       if (input.bankTransactionId) {
         await tx.$queryRaw`SELECT id FROM bank_transactions WHERE id = ${input.bankTransactionId} AND deleted_at IS NULL FOR UPDATE`;
-        const bankTransaction = await tx.bankTransaction.findFirst({ where: { id: input.bankTransactionId, deletedAt: null, reimbursementPayment: null } });
-        if (!bankTransaction) throw new AppError("BANK_TRANSACTION_NOT_FOUND", "Bank transaction not found", 404);
-        if (bankTransaction.voucherId) throw new AppError("BANK_TRANSACTION_ALREADY_MATCHED", "Bank transaction is already posted and cannot be bound to a tax payment", 409);
-        if (!bankTransaction.amount.abs().equals(amount)) throw new AppError("BANK_AMOUNT_MISMATCH", "Bank transaction amount does not match tax payment amount", 409);
+        const bankTransaction = await tx.bankTransaction.findFirst({
+          where: {
+            id: input.bankTransactionId,
+            deletedAt: null,
+            reimbursementPayment: null,
+            taxPayment: null,
+            receivableSettlement: null,
+            payableSettlement: null,
+          },
+        });
+        if (!bankTransaction) throw new AppError("BANK_TRANSACTION_NOT_FOUND", "银行流水不存在或已被其他业务占用", 404);
+        if (bankTransaction.voucherId) throw new AppError("BANK_TRANSACTION_ALREADY_MATCHED", "该银行流水已生成或绑定凭证，不能再用于缴税", 409);
+        if (!bankTransaction.amount.abs().equals(amount)) throw new AppError("BANK_AMOUNT_MISMATCH", "银行流水金额与缴税金额不一致", 409);
         const profile = await tx.companyProfile.findFirst({ where: { deletedAt: null }, select: { bankAccount: true } });
         if (this.bankDirection(bankTransaction, profile?.bankAccount) !== "OUTFLOW") {
-          throw new AppError("BANK_DIRECTION_MISMATCH", "Tax payment must be bound to an outgoing bank transaction", 409);
+          throw new AppError("BANK_DIRECTION_MISMATCH", "缴纳税款必须绑定银行流出流水", 409);
         }
         const used = await tx.taxPayment.findFirst({ where: { bankTransactionId: input.bankTransactionId } });
-        if (used) throw new AppError("BANK_TRANSACTION_ALREADY_MATCHED", "Bank transaction is already bound to another tax payment", 409);
+        if (used) throw new AppError("BANK_TRANSACTION_ALREADY_MATCHED", "该银行流水已绑定其他税款缴纳记录", 409);
       }
 
       const period = this.periods
         ? await this.periods.resolveOpenPeriod(paymentDate)
         : await tx.accountingPeriod.findFirst({ where: { startDate: { lte: paymentDate }, endDate: { gte: paymentDate }, status: 0, deletedAt: null } });
       if (!period) throw new AppError("ACCOUNTING_PERIOD_NOT_FOUND", "缴款日期没有对应的开放会计期间，未登记缴款", 409);
-      const bankAccount = await (tx as any).account.findFirst({
-        where: { code: "1002", deletedAt: null, isEnabled: true, isLeaf: true },
-        select: { id: true },
-      }) ?? await (tx as any).account.findFirst({
-        where: { code: { startsWith: "1002" }, deletedAt: null, isEnabled: true, isLeaf: true },
-        select: { id: true },
-      });
+      const bankAccount = input.bankAccountId
+        ? await (tx as any).account.findFirst({
+            where: {
+              id: input.bankAccountId,
+              deletedAt: null,
+              isEnabled: true,
+              isLeaf: true,
+              OR: input.bankTransactionId
+                ? [{ code: { startsWith: "1002" } }]
+                : [{ code: { startsWith: "1002" } }, { code: { startsWith: "1001" } }, { code: { startsWith: "1012" } }],
+            },
+            select: { id: true, code: true },
+          })
+        : (await (tx as any).account.findFirst({
+            where: { code: "1002", deletedAt: null, isEnabled: true, isLeaf: true },
+            select: { id: true },
+          })) ?? (await (tx as any).account.findFirst({
+            where: { code: { startsWith: "1002" }, deletedAt: null, isEnabled: true, isLeaf: true },
+            select: { id: true },
+          }));
+      if (input.bankAccountId && !bankAccount) {
+        throw new AppError(
+          "INVALID_BANK_ACCOUNT",
+          input.bankTransactionId ? "绑定银行流水时付款科目必须是 1002 银行存款末级科目" : "付款科目必须是资金类末级科目",
+          400,
+        );
+      }
       const findLeafTaxAccount = async (codes: string[]) => {
         for (const code of codes) {
           const exact = await (tx as any).account.findFirst({
@@ -322,8 +354,118 @@ export class TaxService {
       }
       if (input.bankTransactionId) await (tx as any).bankTransaction.update({ where: { id: input.bankTransactionId }, data: { voucherId: voucher.id } });
       if (alreadyPaid.plus(amount).equals(declaration.declaredAmount)) await tx.taxDeclaration.update({ where: { id }, data: { status: "PAID" } });
+      if (input.bankTransactionId && typeof (tx as any).voucherSource?.create === "function") {
+        await (tx as any).voucherSource.create({ data: { voucherId: voucher.id, bankTransactionId: input.bankTransactionId } });
+      }
       await tx.auditLog.create({ data: { actorId, action: "UPDATE", resourceType: "TaxDeclaration", resourceId: id, description: "登记税款缴纳", afterData: { amount: amount.toString(), paymentDate: input.paymentDate, paymentReference: input.paymentReference ?? null, voucherId: voucher.id } } });
       return this.getDeclarationFrom(tx, id);
+    });
+  }
+
+  async cancelPayment(paymentId: number, reason: string, actor: { actorId: number; role: string }) {
+    if (!canManageAccounting(actor.role as AuthRole)) {
+      throw new AppError("FORBIDDEN", "仅财务主管或管理员可以撤销税款缴纳凭证", 403);
+    }
+    const trimmed = reason.trim();
+    if (!trimmed || trimmed.length > 500) {
+      throw new AppError("INVALID_VOID_REASON", "撤销原因不能为空且不能超过500字", 400);
+    }
+    return this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM tax_payments WHERE id = ${paymentId} FOR UPDATE`;
+      }
+      const payment = await tx.taxPayment.findFirst({
+        where: { id: paymentId },
+        include: { declaration: true, voucher: { select: { id: true, voucherNo: true, periodId: true, status: true } } },
+      });
+      if (!payment) throw new AppError("TAX_PAYMENT_NOT_FOUND", "缴款记录不存在", 404);
+      if (payment.voucher) {
+        if (this.periods) await this.periods.assertVoucherOperation(payment.voucher.periodId);
+        await voidSourceManagedVoucher(tx, payment.voucher.id, actor.actorId, trimmed);
+      }
+      if (payment.bankTransactionId) {
+        await tx.bankTransaction.updateMany({
+          where: { id: payment.bankTransactionId, ...(payment.voucherId ? { voucherId: payment.voucherId } : {}) },
+          data: { voucherId: null },
+        });
+      }
+      await tx.taxPayment.delete({ where: { id: paymentId } });
+      if (payment.declaration.status === "PAID") {
+        await tx.taxDeclaration.update({
+          where: { id: payment.declarationId },
+          data: { status: "DECLARED" },
+        });
+      }
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.actorId,
+          action: "UPDATE",
+          resourceType: "TaxDeclaration",
+          resourceId: payment.declarationId,
+          description: `撤销税款缴纳记录 #${paymentId}`,
+          beforeData: { paymentId, amount: payment.amount.toString(), voucherNo: payment.voucher?.voucherNo ?? null },
+          afterData: { cancelled: true, reason: trimmed },
+        },
+      });
+      return this.getDeclarationFrom(tx, payment.declarationId);
+    });
+  }
+
+  async getSurchargeStatus(periodId: number) {
+    const events = await this.prisma.accountingEvent.findMany({
+      where: { eventType: "TAX_SURCHARGE_ACCRUAL", sourceType: "AccountingPeriod", sourceId: periodId, deletedAt: null },
+      include: { voucher: { select: { id: true, voucherNo: true, status: true, totalDebit: true } } },
+      orderBy: { id: "desc" },
+    });
+    const active = events.find((e) => e.voucher && e.voucher.status !== VOUCHER_STATUS.VOID);
+    return {
+      hasAccrued: Boolean(active),
+      voucher: active?.voucher ?? null,
+    };
+  }
+
+  async cancelSurcharges(periodId: number, reason: string, actor: { actorId: number; role: string }) {
+    if (!canManageAccounting(actor.role as AuthRole)) {
+      throw new AppError("FORBIDDEN", "仅财务主管或管理员可以撤销附加税计提凭证", 403);
+    }
+    const trimmed = reason.trim();
+    if (!trimmed || trimmed.length > 500) {
+      throw new AppError("INVALID_VOID_REASON", "撤销原因不能为空且不能超过500字", 400);
+    }
+    return this.prisma.$transaction(async (tx) => {
+      const period = await tx.accountingPeriod.findFirst({ where: { id: periodId, deletedAt: null } });
+      if (!period) throw new AppError("ACCOUNTING_PERIOD_NOT_FOUND", "会计期间不存在", 404);
+      if (period.status !== ACCOUNTING_PERIOD_STATUS.OPEN) {
+        throw new AppError("PERIOD_CLOSED", "已关账会计期间不能撤销附加税计提凭证", 409);
+      }
+      const events = await tx.accountingEvent.findMany({
+        where: { eventType: "TAX_SURCHARGE_ACCRUAL", sourceType: "AccountingPeriod", sourceId: periodId, deletedAt: null },
+        include: { voucher: { select: { id: true, voucherNo: true, status: true } } },
+      });
+      if (!events.length) {
+        throw new AppError("SURCHARGE_ACCRUAL_NOT_FOUND", "该期间未找到有效附加税计提凭证", 404);
+      }
+      const now = new Date();
+      let voidedVoucherNo: string | null = null;
+      for (const ev of events) {
+        if (ev.voucherId && ev.voucher?.status !== VOUCHER_STATUS.VOID) {
+          await voidSourceManagedVoucher(tx, ev.voucherId, actor.actorId, trimmed, { eventType: "TAX_SURCHARGE_ACCRUAL", now });
+          voidedVoucherNo = ev.voucher?.voucherNo ?? null;
+        } else {
+          await softDeleteVoucherEvents(tx, ev.voucherId ?? 0, { eventType: "TAX_SURCHARGE_ACCRUAL", now });
+        }
+      }
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.actorId,
+          action: "UPDATE",
+          resourceType: "AccountingPeriod",
+          resourceId: periodId,
+          description: `撤销${period.periodCode}附加税计提凭证`,
+          afterData: { voidedVoucherNo, reason: trimmed },
+        },
+      });
+      return { periodId, voidedVoucherNo };
     });
   }
 

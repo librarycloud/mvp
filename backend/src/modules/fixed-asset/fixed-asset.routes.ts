@@ -13,6 +13,7 @@ export async function fixedAssetRoutes(app: FastifyInstance, o: { controller: Fi
   app.get("/:id", { ...secure, schema: { params: id }, handler: o.controller.get });
   app.get("/:id/disposals", { ...secure, schema: { params: id }, handler: o.controller.disposals });
   app.post("/:id/disposal", { ...secure, schema: { params: id, body: disposal }, handler: o.controller.dispose });
+  app.post("/:id/disposal/cancel", { ...secure, schema: { params: id, body: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 500 }) }) }, handler: o.controller.cancelDisposal });
   app.put("/:id", { ...secure, schema: { params: id, body: Type.Partial(body) }, handler: o.controller.update });
   app.post("/:id/status", { ...secure, schema: { params: id, body: Type.Object({ status: Type.Integer({ minimum: 0, maximum: 3 }) }) }, handler: o.controller.status });
 }

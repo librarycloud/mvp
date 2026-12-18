@@ -5,6 +5,7 @@ import { FIXED_ASSET_STATUS } from "../../common/status-codes.js";
 import type { AuthRole } from "../auth/auth.types.js";
 import type { AccountingPeriodResolver } from "../accounting-period/accounting-period.types.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
+import { voidSourceManagedVoucher } from "../voucher/voucher-source-cleanup.helper.js";
 import { VOUCHER_STATUS } from "../../common/status-codes.js";
 import { calculateMonthlyDepreciation } from "../depreciation/depreciation-calculator.js";
 
@@ -146,6 +147,64 @@ export class FixedAssetService {
     const asset = await this.prisma.fixedAsset.findFirst({ where: { id, deletedAt: null }, select: { id: true } });
     if (!asset) throw new AppError("FIXED_ASSET_NOT_FOUND", "固定资产不存在", 404);
     return this.prisma.fixedAssetDisposal.findMany({ where: { assetId: id, deletedAt: null }, include: { voucher: true }, orderBy: { disposalDate: "desc" } });
+  }
+
+  async cancelDisposal(id: number, reason: string, actor: Actor) {
+    this.admin(actor);
+    const trimmed = reason.trim();
+    if (!trimmed || trimmed.length > 500) {
+      throw new AppError("INVALID_VOID_REASON", "撤销原因不能为空且不能超过500字", 400);
+    }
+    return this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM fixed_assets WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      }
+      const asset = await tx.fixedAsset.findFirst({
+        where: { id, deletedAt: null },
+        include: { disposals: { where: { deletedAt: null }, orderBy: { createdAt: "desc" }, take: 1 } },
+      });
+      if (!asset) throw new AppError("FIXED_ASSET_NOT_FOUND", "固定资产不存在", 404);
+      const disposal = asset.disposals[0];
+      if (!disposal || !disposal.voucherId) {
+        throw new AppError("FIXED_ASSET_DISPOSAL_NOT_FOUND", "未找到可撤销的资产处置记录", 404);
+      }
+      const voucher = await tx.voucher.findFirst({ where: { id: disposal.voucherId, deletedAt: null }, select: { id: true, periodId: true } });
+      if (!voucher) throw new AppError("VOUCHER_NOT_FOUND", "处置凭证不存在", 404);
+      if (this.periods) await this.periods.assertVoucherOperation(voucher.periodId);
+
+      const now = new Date();
+      await voidSourceManagedVoucher(tx, disposal.voucherId, actor.actorId, trimmed, { now });
+      await tx.fixedAssetDisposal.update({
+        where: { id: disposal.id },
+        data: { deletedAt: now },
+      });
+      // Remove the disposal-month extra depreciation record created by dispose() (which has voucherId: null)
+      await tx.depreciationRecord.updateMany({
+        where: { assetId: id, periodId: voucher.periodId, voucherId: null, deletedAt: null },
+        data: { deletedAt: now },
+      });
+
+      const agg = await tx.depreciationRecord.aggregate({
+        where: { assetId: id, deletedAt: null, status: 2 },
+        _sum: { amount: true },
+      });
+      const restoredAccumulated = agg._sum.amount ?? ZERO;
+      const restoredNetValue = asset.originalValue.minus(restoredAccumulated);
+      await tx.fixedAsset.update({
+        where: { id },
+        data: {
+          status: FIXED_ASSET_STATUS.ACTIVE,
+          accumulatedDepreciation: restoredAccumulated,
+          netValue: restoredNetValue,
+        },
+      });
+      await this.audit(tx, actor.actorId, "UPDATE", id, {
+        cancelledDisposalId: disposal.id,
+        voidedVoucherId: disposal.voucherId,
+        reason: trimmed,
+      });
+      return { assetId: id, cancelledDisposalId: disposal.id, voidedVoucherId: disposal.voucherId };
+    });
   }
 
   private data(input: any, partial = false) {

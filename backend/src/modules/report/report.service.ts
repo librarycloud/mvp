@@ -203,7 +203,7 @@ export class ReportService {
   async getFiscalYearStart(fiscalYear: number, periodEnd: Date) {
     const periods = await this.repository.listAccountingPeriods(fiscalYear);
     const starts = periods
-      .filter((period) => period.month <= periodEnd.getMonth() + 1)
+      .filter((period) => period.startDate.getTime() <= periodEnd.getTime())
       .map((period) => period.startDate.getTime());
     return starts.length ? new Date(Math.min(...starts)) : new Date(fiscalYear, 0, 1);
   }
@@ -225,25 +225,55 @@ export class ReportService {
     const mappings = line.reportItem?.accountMappings ?? [];
     const periodStart = new Date((report as any).periodStart);
     const periodEnd = new Date((report as any).periodEnd);
-    const openingEnd = new Date(periodStart.getTime() - 1);
+    const fiscalYear = Number((report as any).fiscalYear ?? periodEnd.getFullYear());
+    const yearStart = await this.getFiscalYearStart(fiscalYear, periodEnd);
+    const isBalanceSheet = (report as any).template?.type === "BALANCE_SHEET";
+    const openingEnd = isBalanceSheet
+      ? new Date(yearStart.getTime() - 1)
+      : new Date(periodStart.getTime() - 1);
     const earliest = new Date(1900, 0, 1);
 
-    const [openingTotals, periodTotals] = await Promise.all([
+    const hasYtdMapping = mappings.some((m: any) => String(m.valueType ?? "").startsWith("YEAR_TO_DATE_"));
+    const [allAccounts, openingTotals, periodTotals, ytdTotals] = await Promise.all([
+      this.repository.listAccounts(),
       this.repository.aggregateEntries(earliest, openingEnd),
       this.repository.aggregateEntries(periodStart, periodEnd),
+      hasYtdMapping ? this.repository.aggregateEntries(yearStart, periodEnd) : Promise.resolve([]),
     ]);
+
+    const children = new Map<number, number[]>();
+    for (const acc of allAccounts) {
+      if (acc.parentId) children.set(acc.parentId, [...(children.get(acc.parentId) ?? []), acc.id]);
+    }
+    const resolveTargetIds = (m: any): Set<number> => {
+      if (m.includeChildren === false) return new Set([m.accountId]);
+      const prefix = m.account?.code ?? allAccounts.find((a) => a.id === m.accountId)?.code;
+      return new Set([
+        ...this.descendants(m.accountId, children),
+        ...(prefix ? allAccounts.filter((a) => a.code?.startsWith(prefix)).map((a) => a.id) : []),
+      ]);
+    };
+    const sumForIds = (totalsMap: Map<number, { debit: string; credit: string }>, ids: Set<number>) => {
+      let debit = new Prisma.Decimal(0);
+      let credit = new Prisma.Decimal(0);
+      for (const id of ids) {
+        const entry = totalsMap.get(id);
+        if (!entry) continue;
+        debit = debit.plus(entry.debit);
+        credit = credit.plus(entry.credit);
+      }
+      return { debit, credit };
+    };
 
     const openingMap = new Map(openingTotals.map((t) => [t.accountId, t]));
     const periodMap = new Map(periodTotals.map((t) => [t.accountId, t]));
+    const ytdMap = new Map(ytdTotals.map((t) => [t.accountId, t]));
 
     const accounts = mappings.map((m: any) => {
       const acc = m.account ?? { id: m.accountId, code: `Account-${m.accountId}`, name: `科目-${m.accountId}` };
-      const op = openingMap.get(m.accountId);
-      const pr = periodMap.get(m.accountId);
-      const opDebit = new Prisma.Decimal(op?.debit ?? 0);
-      const opCredit = new Prisma.Decimal(op?.credit ?? 0);
-      const prDebit = new Prisma.Decimal(pr?.debit ?? 0);
-      const prCredit = new Prisma.Decimal(pr?.credit ?? 0);
+      const targetIds = resolveTargetIds(m);
+      const { debit: opDebit, credit: opCredit } = sumForIds(openingMap, targetIds);
+      const { debit: prDebit, credit: prCredit } = sumForIds(periodMap, targetIds);
       return {
         id: acc.id,
         code: acc.code,
@@ -274,12 +304,10 @@ export class ReportService {
 
     const contributingAccounts = mappings.map((m: any) => {
       const acc = m.account ?? { id: m.accountId, code: `Account-${m.accountId}`, name: `科目-${m.accountId}` };
-      const op = openingMap.get(m.accountId);
-      const pr = periodMap.get(m.accountId);
-      const opDebit = new Prisma.Decimal(op?.debit ?? 0);
-      const opCredit = new Prisma.Decimal(op?.credit ?? 0);
-      const prDebit = new Prisma.Decimal(pr?.debit ?? 0);
-      const prCredit = new Prisma.Decimal(pr?.credit ?? 0);
+      const targetIds = resolveTargetIds(m);
+      const { debit: opDebit, credit: opCredit } = sumForIds(openingMap, targetIds);
+      const { debit: prDebit, credit: prCredit } = sumForIds(periodMap, targetIds);
+      const { debit: ytDebit, credit: ytCredit } = sumForIds(ytdMap, targetIds);
       const clDebit = opDebit.plus(prDebit);
       const clCredit = opCredit.plus(prCredit);
 
@@ -292,16 +320,22 @@ export class ReportService {
           amt = m.direction === "CREDIT" ? clCredit.minus(clDebit) : clDebit.minus(clCredit);
           break;
         case "PERIOD_DEBIT":
-        case "YEAR_TO_DATE_DEBIT":
           amt = prDebit;
           break;
+        case "YEAR_TO_DATE_DEBIT":
+          amt = ytDebit;
+          break;
         case "PERIOD_CREDIT":
-        case "YEAR_TO_DATE_CREDIT":
           amt = prCredit;
           break;
+        case "YEAR_TO_DATE_CREDIT":
+          amt = ytCredit;
+          break;
         case "PERIOD_NET":
-        case "YEAR_TO_DATE_NET":
           amt = m.direction === "CREDIT" ? prCredit.minus(prDebit) : prDebit.minus(prCredit);
+          break;
+        case "YEAR_TO_DATE_NET":
+          amt = m.direction === "CREDIT" ? ytCredit.minus(ytDebit) : ytDebit.minus(ytCredit);
           break;
         default:
           amt = m.direction === "CREDIT" ? prCredit.minus(prDebit) : prDebit.minus(prCredit);
@@ -499,6 +533,7 @@ export class ReportService {
       }
 
       // 四舍五入分角尾差自动抹平（<= 0.05 元），微调未分配利润，确保两边总计分毫不差适配税局严格校验
+      const totalEquityItem = template.items.find((item) => item.itemCode === "TOTAL_EQUITY");
       if (!diff.isZero() && absDiff.lessThanOrEqualTo(new Prisma.Decimal("0.05"))) {
         const profitItem = template.items.find((item) => item.itemCode === "UNDISTRIBUTED_PROFIT" || item.itemCode === "CURRENT_PROFIT");
         if (profitItem) {
@@ -507,6 +542,13 @@ export class ReportService {
             value: prev.plus(diff),
             trace: { ...(closing.get(profitItem.id)?.trace ?? {}), roundingAdjustment: diff.toString() },
           });
+          if (totalEquityItem) {
+            const prevEq = closing.get(totalEquityItem.id)?.value ?? new Prisma.Decimal(0);
+            closing.set(totalEquityItem.id, {
+              value: prevEq.plus(diff),
+              trace: { ...(closing.get(totalEquityItem.id)?.trace ?? {}), roundingAdjustment: diff.toString() },
+            });
+          }
           closing.set(totalLiabilitiesAndEquityItem.id, {
             value: assets,
             trace: { ...(closing.get(totalLiabilitiesAndEquityItem.id)?.trace ?? {}), roundingAdjustment: diff.toString() },
@@ -527,6 +569,13 @@ export class ReportService {
             value: prev.plus(opDiff),
             trace: { ...(opening.get(profitItem.id)?.trace ?? {}), roundingAdjustment: opDiff.toString() },
           });
+          if (totalEquityItem) {
+            const prevEq = opening.get(totalEquityItem.id)?.value ?? new Prisma.Decimal(0);
+            opening.set(totalEquityItem.id, {
+              value: prevEq.plus(opDiff),
+              trace: { ...(opening.get(totalEquityItem.id)?.trace ?? {}), roundingAdjustment: opDiff.toString() },
+            });
+          }
           opening.set(totalLiabilitiesAndEquityItem.id, {
             value: opAssets,
             trace: { ...(opening.get(totalLiabilitiesAndEquityItem.id)?.trace ?? {}), roundingAdjustment: opDiff.toString() },
@@ -822,7 +871,17 @@ export class ReportService {
     const ids = new Set<number>();
     for (const item of cashItems) {
       for (const mapping of item.mappings.filter((mapping) => mapping.valueType === "CLOSING_BALANCE" || mapping.valueType === "OPENING_BALANCE")) {
-        for (const accountId of mapping.includeChildren ? this.descendants(mapping.accountId, children) : [mapping.accountId]) ids.add(accountId);
+        if (mapping.includeChildren) {
+          for (const accountId of this.descendants(mapping.accountId, children)) ids.add(accountId);
+          const prefix = accounts.find((a) => a.id === mapping.accountId)?.code;
+          if (prefix) {
+            for (const a of accounts) {
+              if (a.code?.startsWith(prefix)) ids.add(a.id);
+            }
+          }
+        } else {
+          ids.add(mapping.accountId);
+        }
       }
     }
     if (!ids.size) throw new AppError("REPORT_CASH_FLOW_TEMPLATE_INVALID", "直接法现金流量表未配置现金及现金等价物科目", 409);

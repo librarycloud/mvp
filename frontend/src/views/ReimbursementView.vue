@@ -28,6 +28,7 @@ const accounts = ref<AccountOption[]>([]);
 const expenseTypes = ref<ExpenseTypeOption[]>([]);
 const availableInvoices = ref<ImportedInvoice[]>([]);
 const availableBankTransactions = ref<any[]>([]);
+const conflictingVoucheredBankTxs = ref<any[]>([]);
 const invoiceLoading = ref(false);
 const summary = ref<any>({});
 const loading = ref(false);
@@ -66,6 +67,20 @@ const voucherStatusColors: Record<VoucherStatus, "info" | "warning" | "success" 
 const voucherCategoryLabels: Record<VoucherCategory, string> = { RECEIPT: "收款", PAYMENT: "付款", TRANSFER: "转账", ACCRUAL: "计提", CLOSING: "结转", OTHER: "其他" };
 const postableAccounts = computed(() => accounts.value.filter(row => row.isLeaf && row.isEnabled));
 const inputTaxAccounts = computed(() => postableAccounts.value.filter(row => row.code === "22210101"));
+const bankDepositAccounts = computed(() => postableAccounts.value.filter(row => row.code.startsWith("1002")));
+const expenseOrAssetAccounts = computed(() => {
+  const nonCash = postableAccounts.value.filter(row => !row.code.startsWith("1001") && !row.code.startsWith("1002") && !row.code.startsWith("1012"));
+  return nonCash.length ? nonCash : postableAccounts.value;
+});
+const paymentAccountOptions = computed(() => {
+  if (payForm.bankTransactionId) {
+    return bankDepositAccounts.value;
+  }
+  const cashAndBank = postableAccounts.value.filter(
+    row => row.code.startsWith("1002") || row.code.startsWith("1001") || row.code.startsWith("1012") || row.code.startsWith("2241"),
+  );
+  return cashAndBank.length ? cashAndBank : postableAccounts.value;
+});
 const selectedInvoices = computed(() => form.invoiceIds.flatMap(id => {
   const invoice = availableInvoices.value.find(row => row.id === id);
   return invoice ? [invoice] : [];
@@ -264,19 +279,61 @@ async function cancelPayment(row: any) {
   } catch { return; } // 用户点取消
   await transition(row, "cancel-payment", "报销付款已撤销", { reason: result.value });
 }
-async function openPay(row: any) { active.value = row; Object.assign(payForm, { paymentDate: todayBusinessDate(), expenseAccountId: "", inputTaxAccountId: "", paymentAccountId: "", bankTransactionId: "", remark: "" }); availableBankTransactions.value = await api.get<any[]>(`/reimbursements/${row.id}/available-bank-transactions`); payVisible.value = true; }
+async function openPay(row: any) {
+  active.value = row;
+  const defaultBank = bankDepositAccounts.value[0];
+  const defaultInputTax = inputTaxAccounts.value[0];
+  const expenseTypeText = String(row.expenseType ?? "").trim();
+  const matchedExpense = expenseTypeText
+    ? expenseOrAssetAccounts.value.find(acc => acc.name.includes(expenseTypeText) || expenseTypeText.includes(acc.name))
+    : undefined;
+  Object.assign(payForm, {
+    paymentDate: todayBusinessDate(),
+    expenseAccountId: matchedExpense?.id ?? "",
+    inputTaxAccountId: defaultInputTax?.id ?? "",
+    paymentAccountId: defaultBank?.id ?? "",
+    bankTransactionId: "",
+    remark: "",
+  });
+  const [available, voucheredRes] = await Promise.all([
+    api.get<any[]>(`/reimbursements/${row.id}/available-bank-transactions`),
+    api.get<{ items: any[] }>("/bank-transactions?voucherStatus=VOUCHERED&pageSize=100").catch(() => ({ items: [] })),
+  ]);
+  availableBankTransactions.value = available;
+  if (available.length === 1) {
+    payForm.bankTransactionId = available[0].id;
+  }
+  const targetAmount = Number(row.amount);
+  conflictingVoucheredBankTxs.value = (voucheredRes.items ?? []).filter((tx: any) =>
+    Math.abs(Math.abs(Number(tx.amount)) - targetAmount) < 0.005
+    && tx.voucher?.status !== 3
+    && tx.voucher?.sourceType === "BANK_TRANSACTION",
+  );
+  payVisible.value = true;
+}
+function handlePayBankTransactionChange(bankTransactionId: number | "") {
+  if (!bankTransactionId) return;
+  const selectedPayment = bankDepositAccounts.value.find(acc => acc.id === payForm.paymentAccountId);
+  if (!selectedPayment) {
+    payForm.paymentAccountId = bankDepositAccounts.value[0]?.id ?? "";
+  }
+}
 async function pay() {
   if (submitting.value) return;
   if (!payForm.paymentDate) return ElMessage.warning("请选择付款日期");
   if (!payForm.expenseAccountId) return ElMessage.warning("请选择费用或资产科目");
   if (!payForm.paymentAccountId) return ElMessage.warning("请选择付款科目");
+  if (payForm.bankTransactionId && !bankDepositAccounts.value.some(acc => acc.id === payForm.paymentAccountId)) {
+    return ElMessage.warning("选择银行流水时，付款科目必须是 1002 银行存款末级科目");
+  }
   if (activeDeductibleTaxTotal.value > 0 && !payForm.inputTaxAccountId) return ElMessage.warning("请选择进项税额科目");
   submitting.value = true;
   try {
     const { inputTaxAccountId, bankTransactionId, ...base } = payForm;
+    const effectiveInputTaxAccountId = activeDeductibleTaxTotal.value > 0 ? inputTaxAccountId : "";
     await api.post(`/reimbursements/${active.value.id}/pay`, {
       ...base,
-      ...(inputTaxAccountId ? { inputTaxAccountId } : {}),
+      ...(effectiveInputTaxAccountId ? { inputTaxAccountId: effectiveInputTaxAccountId } : {}),
       ...(bankTransactionId ? { bankTransactionId } : {}),
     });
     payVisible.value = false;
@@ -420,12 +477,20 @@ onBeforeUnmount(closeAttachmentPreview);
     </el-dialog>
 
     <el-dialog v-model="payVisible" title="报销付款" width="560px">
-      <el-form label-width="110px">
+      <el-alert
+        v-if="!availableBankTransactions.length && conflictingVoucheredBankTxs.length"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 14px"
+        :title="`防重记账提醒：检测到相同金额（¥${money(active?.amount)}）的银行流水已在【银行流水】生成凭证（${conflictingVoucheredBankTxs.map((tx: any) => tx.voucher?.voucherNo).filter(Boolean).join('、')}）。如该报销即那笔流水支付，请先去「银行流水」点击【撤销凭证】，再回来绑定流水付款，以免重复记账！`"
+      />
+      <el-form label-width="135px">
         <el-form-item label="付款日期"><el-date-picker v-model="payForm.paymentDate" value-format="YYYY-MM-DD" type="date"/></el-form-item>
-        <el-form-item label="费用或资产科目"><el-select v-model="payForm.expenseAccountId" filterable style="width:100%"><el-option v-for="row in postableAccounts" :key="row.id" :label="`${row.code} ${row.name}`" :value="row.id"/></el-select></el-form-item>
+        <el-form-item label="费用或资产科目"><el-select v-model="payForm.expenseAccountId" filterable placeholder="借方：选择费用、成本或资产科目（如技术服务费/管理费用）" style="width:100%"><el-option v-for="row in expenseOrAssetAccounts" :key="row.id" :label="`${row.code} ${row.name}`" :value="row.id"/></el-select></el-form-item>
         <el-form-item v-if="activeDeductibleTaxTotal>0" label="进项税科目"><el-select v-model="payForm.inputTaxAccountId" filterable style="width:100%"><el-option v-for="row in inputTaxAccounts" :key="row.id" :label="`${row.code} ${row.name}`" :value="row.id"/></el-select></el-form-item>
-        <el-form-item label="付款科目"><el-select v-model="payForm.paymentAccountId" filterable style="width:100%"><el-option v-for="row in postableAccounts" :key="row.id" :label="`${row.code} ${row.name}`" :value="row.id"/></el-select></el-form-item>
-        <el-form-item label="银行流水"><el-select v-model="payForm.bankTransactionId" clearable filterable placeholder="可选：选择实际付款流水" no-data-text="没有未使用且金额相同的银行流水" style="width:100%"><el-option v-for="row in availableBankTransactions" :key="row.id" :label="`${date(row.transactionDate)} ${row.payeeName ?? row.summary ?? row.transactionNo} ¥${money(row.amount)}`" :value="row.id"/></el-select></el-form-item>
+        <el-form-item label="付款科目"><el-select v-model="payForm.paymentAccountId" filterable placeholder="贷方：默认银行存款（选择银行流水时须为 1002 末级科目）" style="width:100%"><el-option v-for="row in paymentAccountOptions" :key="row.id" :label="`${row.code} ${row.name}`" :value="row.id"/></el-select></el-form-item>
+        <el-form-item label="银行流水"><el-select v-model="payForm.bankTransactionId" clearable filterable placeholder="可选：选择实际付款流水" no-data-text="没有未使用且金额相同的银行流水" style="width:100%" @change="handlePayBankTransactionChange"><el-option v-for="row in availableBankTransactions" :key="row.id" :label="`${date(row.transactionDate)} ${row.payeeName ?? row.summary ?? row.transactionNo} ¥${money(row.amount)}`" :value="row.id"/></el-select></el-form-item>
         <el-descriptions :column="2" border size="small">
           <el-descriptions-item label="报销金额">{{ money(active?.amount) }}</el-descriptions-item>
           <el-descriptions-item label="可抵扣税额">{{ money(activeDeductibleTaxTotal) }}</el-descriptions-item>

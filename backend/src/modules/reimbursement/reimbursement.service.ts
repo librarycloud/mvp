@@ -5,6 +5,7 @@ import { canManageAccounting, canOperateCash } from "../../common/auth/authoriza
 import { VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { AccountingPeriodResolver } from "../accounting-period/accounting-period.types.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
+import { assertAndCleanVoucherReconciliation, softDeleteVoucherEvents } from "../voucher/voucher-source-cleanup.helper.js";
 import type {
   AvailableInvoiceFilter,
   ReimbursementActor,
@@ -147,7 +148,15 @@ export class ReimbursementService {
     const current = await this.prisma.reimbursement.findFirst({ where: { id, deletedAt: null } });
     if (!current) throw new AppError("REIMBURSEMENT_NOT_FOUND", "报销单不存在", 404);
     return this.prisma.bankTransaction.findMany({
-      where: { deletedAt: null, voucherId: null, amount: { in: [current.amount, current.amount.negated()] }, reimbursementPayment: null },
+      where: {
+        deletedAt: null,
+        voucherId: null,
+        amount: { in: [current.amount, current.amount.negated()] },
+        reimbursementPayment: null,
+        taxPayment: null,
+        receivableSettlement: null,
+        payableSettlement: null,
+      },
       orderBy: [{ transactionDate: "desc" }, { transactionNo: "asc" }],
       take: 50,
     });
@@ -350,7 +359,17 @@ export class ReimbursementService {
       let bankTransaction: Awaited<ReturnType<typeof tx.bankTransaction.findFirst>> = null;
       if (input.bankTransactionId) {
         await tx.$queryRaw`SELECT id FROM bank_transactions WHERE id = ${input.bankTransactionId} AND deleted_at IS NULL FOR UPDATE`;
-        bankTransaction = await tx.bankTransaction.findFirst({ where: { id: input.bankTransactionId, deletedAt: null, voucherId: null, reimbursementPayment: null, taxPayment: null } });
+        bankTransaction = await tx.bankTransaction.findFirst({
+          where: {
+            id: input.bankTransactionId,
+            deletedAt: null,
+            voucherId: null,
+            reimbursementPayment: null,
+            taxPayment: null,
+            receivableSettlement: null,
+            payableSettlement: null,
+          },
+        });
         if (!bankTransaction) throw new AppError("BANK_TRANSACTION_UNAVAILABLE", "银行流水不存在或已被使用", 409);
         if (!bankTransaction.amount.abs().equals(current.amount.abs())) throw new AppError("BANK_AMOUNT_MISMATCH", "银行流水金额的绝对值必须等于报销付款金额", 409);
         if (!accounts.some(row => row.id === input.paymentAccountId && row.code.startsWith("1002"))) throw new AppError("INVALID_BANK_ACCOUNT", "选择银行流水时付款科目必须是银行存款末级科目", 400);
@@ -390,7 +409,10 @@ export class ReimbursementService {
       if (bankTransaction) {
         await tx.bankTransaction.update({ where: { id: bankTransaction.id }, data: { voucherId: voucher.id } });
         const paymentEntry = await tx.voucherEntry.findFirstOrThrow({ where: { voucherId: voucher.id, accountId: input.paymentAccountId, deletedAt: null } });
-        const reconciliation = await tx.bankReconciliation.findFirst({ where: { periodId: period.id, bankAccountId: input.paymentAccountId, status: 0, deletedAt: null } });
+        const txInPeriod = !period.startDate || !period.endDate || (bankTransaction.transactionDate >= period.startDate && bankTransaction.transactionDate <= period.endDate);
+        const reconciliation = txInPeriod && typeof (tx as any).bankReconciliation?.findFirst === "function"
+          ? await tx.bankReconciliation.findFirst({ where: { periodId: period.id, bankAccountId: input.paymentAccountId, status: 0, deletedAt: null } })
+          : null;
         if (reconciliation) await tx.bankReconciliationMatch.create({ data: { reconciliationId: reconciliation.id, bankTransactionId: bankTransaction.id, voucherEntryId: paymentEntry.id, matchedAmount: current.amount, matchType: "BUSINESS", matchedById: actor.actorId } });
       }
       const invoiceIds = current.invoices.map(row => row.id);
@@ -427,9 +449,14 @@ export class ReimbursementService {
       if (voucher.count !== 1) throw new AppError("REIMBURSEMENT_STATE_CONFLICT", "报销付款状态已发生变化", 409);
       await tx.invoice.updateMany({ where: { reimbursementId: id, voucherId }, data: { voucherId: null } });
       await this.budget.release(tx, id);
+      await assertAndCleanVoucherReconciliation(tx, voucherId, {
+        clearBankTransactions: true,
+        clearVoucherSources: true,
+        now,
+      });
+      await softDeleteVoucherEvents(tx, voucherId, { now });
       if (current.bankTransactionId) {
         await tx.bankTransaction.updateMany({ where: { id: current.bankTransactionId, voucherId }, data: { voucherId: null } });
-        await tx.bankReconciliationMatch.updateMany({ where: { bankTransactionId: current.bankTransactionId, voucherEntry: { voucherId }, deletedAt: null }, data: { deletedAt: now } });
       }
       const row = await tx.reimbursement.update({
         where: { id },

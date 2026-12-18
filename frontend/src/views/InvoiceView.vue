@@ -217,6 +217,28 @@ async function unlinkVoucher(source: any) {
   ElMessage.success("凭证关联已解除");
   await load();
 }
+async function cancelInvoiceVoucher(source: any) {
+  if (!detail.value) return;
+  let result: { value: string };
+  try {
+    result = await ElMessageBox.prompt(
+      `撤销后将作废关联凭证 ${source.voucher?.voucherNo ?? ""}，并恢复该发票为未入账状态。请输入撤销原因：`,
+      "撤销发票凭证",
+      {
+        inputPlaceholder: "例如：科目选择错误 / 重复入账",
+        inputValidator: (v) => Boolean(v?.trim()) || "撤销原因不能为空",
+      },
+    );
+  } catch {
+    return;
+  }
+  const res = await api.post<{ voidedVoucherNo: string }>(`/invoices/${detail.value.id}/cancel-voucher`, {
+    reason: result.value,
+  });
+  ElMessage.success(`已作废凭证 ${res.voidedVoucherNo}，发票已恢复为未入账`);
+  detail.value = await api.get(`/invoices/${detail.value.id}`);
+  await load();
+}
 async function openVoucher(voucherId: number) {
   voucherDetailVisible.value = true;
   voucherDetailLoading.value = true;
@@ -487,7 +509,12 @@ onMounted(async () => { await Promise.all([load(), loadProfile()]); });
             <el-table-column label="凭证日期"><template #default="{row}">{{ date(row.voucher.voucherDate) }}</template></el-table-column>
             <el-table-column prop="voucher.summary" label="摘要" show-overflow-tooltip/>
             <el-table-column prop="voucher.totalDebit" label="金额" align="right"/>
-            <el-table-column v-if="isAdmin && !detail.reimbursementId" label="操作" width="90"><template #default="{row}"><el-button link type="danger" @click="unlinkVoucher(row)">解除</el-button></template></el-table-column>
+            <el-table-column v-if="(isAdmin || canVoid) && !detail.reimbursementId" label="操作" width="110">
+              <template #default="{row}">
+                <el-button v-if="canVoid && row.voucher.sourceType === 'INVOICE'" link type="danger" @click="cancelInvoiceVoucher(row)">撤销凭证</el-button>
+                <el-button v-else-if="isAdmin && row.voucher.sourceType !== 'INVOICE'" link type="danger" @click="unlinkVoucher(row)">解除</el-button>
+              </template>
+            </el-table-column>
           </el-table>
           <h3 class="detail-title">商品明细</h3>
           <el-table table-layout="auto" :data="detail.items" stripe>

@@ -246,7 +246,7 @@ export class BankReconciliationService {
     const [transactions, entries, matches, profile, currentBookClosing, unpostedBankEntryCount] = await Promise.all([
       this.prisma.bankTransaction.findMany({ where: { deletedAt: null, transactionDate: { gte: row.period.startDate, lte: row.period.endDate } }, orderBy: [{ transactionDate: "asc" }, { transactionNo: "asc" }] }),
       this.prisma.voucherEntry.findMany({ where: { deletedAt: null, accountId: row.bankAccountId, voucher: { deletedAt: null, status: VOUCHER_STATUS.POSTED, postingDate: { gte: row.period.startDate, lte: row.period.endDate } } }, include: { voucher: { select: { id: true, voucherNo: true, postingDate: true, summary: true } } }, orderBy: [{ voucher: { postingDate: "asc" } }, { lineNo: "asc" }] }),
-      this.prisma.bankReconciliationMatch.findMany({ where: { reconciliationId: id, deletedAt: null }, include: { bankTransaction: true, voucherEntry: { include: { voucher: { select: { id: true, voucherNo: true, postingDate: true, summary: true } } } }, matchedBy: { select: { id: true, displayName: true } } }, orderBy: { matchedAt: "asc" } }),
+      this.prisma.bankReconciliationMatch.findMany({ where: { reconciliationId: id, deletedAt: null, voucherEntry: { deletedAt: null, voucher: { deletedAt: null, status: VOUCHER_STATUS.POSTED } } }, include: { bankTransaction: true, voucherEntry: { include: { voucher: { select: { id: true, voucherNo: true, postingDate: true, summary: true } } } }, matchedBy: { select: { id: true, displayName: true } } }, orderBy: { matchedAt: "asc" } }),
       this.prisma.companyProfile.findFirst({ where: { deletedAt: null }, select: { bankAccount: true } }),
       this.bookBalance(row.bankAccountId, row.period.endDate),
       this.prisma.voucherEntry.count({ where: { deletedAt: null, accountId: row.bankAccountId, voucher: { deletedAt: null, status: { in: [VOUCHER_STATUS.DRAFT, VOUCHER_STATUS.PENDING] }, postingDate: { gte: row.period.startDate, lte: row.period.endDate } } } }),
@@ -358,7 +358,54 @@ export class BankReconciliationService {
       const lockedReconciliation = await tx.bankReconciliation.findFirst({ where: { id: match.reconciliationId, deletedAt: null }, select: { status: true } });
       if (!lockedReconciliation || lockedReconciliation.status !== STATUS.DRAFT) throw new AppError("BANK_RECONCILIATION_COMPLETED", "Bank reconciliation is no longer editable", 409);
       await tx.bankReconciliationMatch.update({ where: { id: match.id }, data: { deletedAt: new Date() } });
-      await tx.bankTransaction.updateMany({ where: { id: match.bankTransactionId, voucherId: match.voucherEntry.voucherId }, data: { voucherId: null } });
+      const [generatedEvent, linkedSource, linkedBankTx] = await Promise.all([
+        typeof (tx as any).accountingEvent?.findFirst === "function"
+          ? tx.accountingEvent.findFirst({
+              where: {
+                voucherId: match.voucherEntry.voucherId,
+                sourceType: "BankTransaction",
+                sourceId: match.bankTransactionId,
+                deletedAt: null,
+              },
+              select: { id: true },
+            })
+          : Promise.resolve(null),
+        typeof (tx as any).voucherSource?.findFirst === "function"
+          ? (tx as any).voucherSource.findFirst({
+              where: {
+                voucherId: match.voucherEntry.voucherId,
+                bankTransactionId: match.bankTransactionId,
+                deletedAt: null,
+              },
+              select: { id: true },
+            })
+          : Promise.resolve(null),
+        typeof (tx as any).bankTransaction?.findFirst === "function"
+          ? (tx as any).bankTransaction.findFirst({
+              where: { id: match.bankTransactionId, deletedAt: null },
+              select: {
+                reimbursementPayment: { select: { id: true } },
+                taxPayment: { select: { id: true } },
+                receivableSettlement: { select: { id: true } },
+                payableSettlement: { select: { id: true } },
+              },
+            })
+          : Promise.resolve(null),
+      ]);
+      const hasBusinessBinding = Boolean(
+        generatedEvent ||
+        linkedSource ||
+        linkedBankTx?.reimbursementPayment ||
+        linkedBankTx?.taxPayment ||
+        linkedBankTx?.receivableSettlement ||
+        linkedBankTx?.payableSettlement,
+      );
+      if (match.matchType !== "BUSINESS" && !hasBusinessBinding) {
+        await tx.bankTransaction.updateMany({
+          where: { id: match.bankTransactionId, voucherId: match.voucherEntry.voucherId },
+          data: { voucherId: null },
+        });
+      }
       await this.audit(tx, actor.actorId, "DELETE", match.reconciliationId, { matchId });
     });
   }
@@ -370,12 +417,18 @@ export class BankReconciliationService {
     let count = 0;
     for (const transaction of detail.transactions) {
       if (new Prisma.Decimal(transaction.remainingAmount).lessThanOrEqualTo(0)) continue;
+      if (transaction.direction === "UNKNOWN") continue;
       const linkedCandidates = transaction.voucherId
-        ? entries.filter(entry => entry.voucher.id === transaction.voucherId && entry.remainingAmount === transaction.remainingAmount)
+        ? entries.filter(
+            entry =>
+              entry.voucher.id === transaction.voucherId &&
+              entry.direction === transaction.direction &&
+              entry.remainingAmount === transaction.remainingAmount,
+          )
         : [];
-      const candidate = linkedCandidates.length === 1
-        ? linkedCandidates[0]
-        : entries.find(entry => transaction.direction !== "UNKNOWN" && entry.direction === transaction.direction && entry.remainingAmount === transaction.remainingAmount && Math.abs(new Date(entry.voucher.postingDate).getTime() - new Date(transaction.transactionDate).getTime()) <= 3 * 86_400_000);
+      const candidate = transaction.voucherId
+        ? (linkedCandidates.length === 1 ? linkedCandidates[0] : undefined)
+        : entries.find(entry => entry.direction === transaction.direction && entry.remainingAmount === transaction.remainingAmount && Math.abs(new Date(entry.voucher.postingDate).getTime() - new Date(transaction.transactionDate).getTime()) <= 3 * 86_400_000);
       if (!candidate) continue;
       await this.match(id, { bankTransactionId: transaction.id, voucherEntryId: candidate.id, matchedAmount: transaction.remainingAmount }, actor, "AUTO");
       candidate.remainingAmount = "0";
@@ -406,14 +459,36 @@ export class BankReconciliationService {
   }
 
   private require(id: number) { return this.prisma.bankReconciliation.findFirst({ where: { id, deletedAt: null }, include: { period: true, bankAccount: { select: { id: true, code: true, name: true } } } }).then(row => { if (!row) throw new AppError("BANK_RECONCILIATION_NOT_FOUND", "银行对账单不存在", 404); return row; }); }
-  private async linkedMatches(tx: Prisma.TransactionClient, periodId: number, startDate: Date, endDate: Date, bankAccountId: number, matchedById: number, reconciliationId: number) {
-    const transactions = await tx.bankTransaction.findMany({
-      where: { deletedAt: null, voucherId: { not: null }, transactionDate: { gte: startDate, lte: endDate }, reconciliationMatches: { none: { deletedAt: null } } },
-      select: { id: true, amount: true, voucher: { select: { id: true, periodId: true, entries: { where: { accountId: bankAccountId, deletedAt: null }, select: { id: true, debitAmount: true, creditAmount: true } } } } },
-    });
+  private async linkedMatches(tx: Prisma.TransactionClient, periodId: number, startDate: Date, endDate: Date, bankAccountId: number, matchedById: number, reconciliationId: number, _unused?: unknown) {
+    const [transactions, profile] = await Promise.all([
+      tx.bankTransaction.findMany({
+        where: { deletedAt: null, voucherId: { not: null }, transactionDate: { gte: startDate, lte: endDate }, reconciliationMatches: { none: { deletedAt: null } } },
+        select: {
+          id: true,
+          amount: true,
+          payerAccount: true,
+          payeeAccount: true,
+          reconciliationDirection: true,
+          voucher: {
+            select: {
+              id: true,
+              periodId: true,
+              status: true,
+              deletedAt: true,
+              entries: { where: { accountId: bankAccountId, deletedAt: null }, select: { id: true, debitAmount: true, creditAmount: true } },
+            },
+          },
+        },
+      }),
+      tx.companyProfile.findFirst({ where: { deletedAt: null }, select: { bankAccount: true } }),
+    ]);
     return transactions.flatMap(transaction => {
-      if (!transaction.voucher || transaction.voucher.periodId !== periodId) return [];
-      const matchingEntries = transaction.voucher.entries.filter(entry => Prisma.Decimal.max(entry.debitAmount, entry.creditAmount).equals(transaction.amount.abs()));
+      if (!transaction.voucher || transaction.voucher.deletedAt || transaction.voucher.status !== VOUCHER_STATUS.POSTED || transaction.voucher.periodId !== periodId) return [];
+      const txDir = this.transactionDirection(transaction, profile?.bankAccount);
+      if (txDir === "UNKNOWN") return [];
+      const matchingEntries = transaction.voucher.entries.filter(
+        entry => this.entryDirection(entry) === txDir && Prisma.Decimal.max(entry.debitAmount, entry.creditAmount).equals(transaction.amount.abs()),
+      );
       if (matchingEntries.length !== 1) return [];
       return [{ reconciliationId, bankTransactionId: transaction.id, voucherEntryId: matchingEntries[0]!.id, matchedAmount: transaction.amount.abs(), matchType: "BUSINESS", matchedById }];
     });

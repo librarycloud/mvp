@@ -100,6 +100,20 @@ export class BankTransactionController {
       201,
     );
 
+  cancelVoucher = async (
+    request: FastifyRequest<{ Params: BankTransactionParams; Body: { reason: string } }>,
+    reply: FastifyReply,
+  ) =>
+    sendSuccess(
+      reply,
+      await this.service.cancelVoucher(
+        request.params.id,
+        request.body.reason,
+        { actorId: Number(request.user.sub), role: request.user.role },
+      ),
+      "银行流水凭证已撤销",
+    );
+
   private context(request: FastifyRequest): BankImportContext {
     const context: BankImportContext = {
       actorId: Number(request.user.sub),

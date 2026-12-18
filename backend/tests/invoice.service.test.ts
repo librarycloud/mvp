@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Prisma } from "../src/generated/prisma/client.js";
 import { InvoiceService } from "../src/modules/invoice/invoice.service.js";
 import { XmlInvoiceParser } from "../src/modules/invoice/xml-invoice-parser.js";
@@ -217,6 +217,45 @@ describe("InvoiceService", () => {
 
     const voucher = await service.generateVoucher(2, {}, { actorId: 1, role: "ACCOUNTANT" });
     expect(voucher).toEqual(createdVoucher);
+  });
+
+  it("cancels and voids an invoice-generated voucher cleanly", async () => {
+    const voucherUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const eventUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const sourceUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const invoiceUpdate = vi.fn().mockResolvedValue({});
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      invoice: {
+        findFirst: vi.fn().mockResolvedValue({ id: 5, invoiceNumber: "INV-5", reimbursementId: null, voucherId: 88 }),
+        update: invoiceUpdate,
+      },
+      voucher: {
+        findFirst: vi.fn().mockResolvedValue({ id: 88, voucherNo: "2026-000088", status: 2, sourceType: "INVOICE", periodId: 7 }),
+        updateMany: voucherUpdateMany,
+      },
+      accountingEvent: {
+        findFirst: vi.fn().mockResolvedValue({ id: 301 }),
+        updateMany: eventUpdateMany,
+      },
+      accountingPeriod: {
+        findFirst: vi.fn().mockResolvedValue({ status: 0 }),
+      },
+      voucherSource: {
+        updateMany: sourceUpdateMany,
+        findFirst: vi.fn().mockResolvedValue(null),
+      },
+      auditLog: { create: vi.fn().mockResolvedValue({ id: 1 }) },
+    };
+    const prisma = { $transaction: async (work: any) => work(tx) } as any;
+    const service = new InvoiceService(new FakeInvoiceRepository(), new XmlInvoiceParser(), new MemoryFileStorage(), undefined, prisma);
+
+    const res = await service.cancelVoucher(5, "科目选错", { actorId: 1, role: "ADMIN" });
+    expect(res).toEqual({ invoiceId: 5, voidedVoucherId: 88, voidedVoucherNo: "2026-000088", status: "CANCELLED" });
+    expect(voucherUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 3, voidReason: "科目选错" }) }));
+    expect(eventUpdateMany).toHaveBeenCalled();
+    expect(sourceUpdateMany).toHaveBeenCalled();
+    expect(invoiceUpdate).toHaveBeenCalledWith({ where: { id: 5 }, data: { voucherId: null } });
   });
 });
 

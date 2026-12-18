@@ -37,4 +37,17 @@ export class DeferredExpenseController {
       }),
       "月度摊销凭证生成完成",
     );
+
+  cancelRecord = async (
+    request: FastifyRequest<{ Params: { id: number }; Body: { reason: string } }>,
+    reply: FastifyReply,
+  ) =>
+    sendSuccess(
+      reply,
+      await this.service.cancelAmortization(request.params.id, request.body.reason, {
+        actorId: Number(request.user.sub),
+        role: request.user.role,
+      }),
+      "已撤销摊销并作废关联凭证",
+    );
 }

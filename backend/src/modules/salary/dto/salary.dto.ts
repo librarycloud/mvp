@@ -11,4 +11,5 @@ export const SalaryPayBody = Type.Object({
   bankAccountId: Type.Integer({ minimum: 1 }),
   taxPayableAccountId: Type.Optional(Type.Integer({ minimum: 1 })),
   paymentDate: Type.Optional(Type.String({ format: "date" })),
+  bankTransactionId: Type.Optional(Type.Integer({ minimum: 1 })),
 });

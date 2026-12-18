@@ -17,7 +17,18 @@ export function voucherDetailInclude() {
       orderBy: { lineNo: "asc" as const },
     },
     attachments: { where: { deletedAt: null }, orderBy: { createdAt: "asc" as const } },
-    sources: { where: { deletedAt: null } },
+    sources: {
+      where: { deletedAt: null },
+      include: {
+        bankTransaction: { select: { id: true, transactionNo: true, summary: true, voucherId: true } },
+        invoice: { select: { id: true, invoiceNumber: true, voucherId: true } },
+      },
+    },
+    accountingEvents: {
+      where: { deletedAt: null },
+      select: { id: true, eventType: true, sourceType: true, sourceId: true, description: true, createdAt: true },
+      orderBy: { createdAt: "desc" as const },
+    },
     reviewer: { select: { id: true, displayName: true } },
     postedBy: { select: { id: true, displayName: true } },
     voidBy: { select: { id: true, displayName: true } },

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useRouter } from "vue-router";
+import { useAuthStore } from "../stores/auth";
 import { api } from "../utils/api";
 import { formatOperationTime, todayBusinessDate } from "../utils/date";
 import { exportToCsv } from "../utils/export";
@@ -18,6 +19,8 @@ interface AccountOption {
 }
 
 const router = useRouter();
+const auth = useAuthStore();
+const canManageAccounting = computed(() => auth.canManageAccounting);
 const rows = ref<any[]>([]);
 const total = ref(0);
 const loading = ref(false);
@@ -481,6 +484,28 @@ async function submitQuickVoucher() {
   }
 }
 
+async function cancelBankVoucher(row: any) {
+  let result: { value: string };
+  try {
+    result = await ElMessageBox.prompt(
+      `确认撤销流水关联凭证【${row.voucher?.voucherNo ?? ""}】吗？撤销后将作废该凭证并把本条流水恢复为“未入账”。`,
+      "撤销银行流水凭证",
+      {
+        type: "warning",
+        inputPattern: /\S+/,
+        inputErrorMessage: "撤销原因不能为空",
+        confirmButtonText: "确认撤销",
+        cancelButtonText: "取消",
+      },
+    );
+  } catch {
+    return;
+  }
+  await api.post(`/bank-transactions/${row.id}/cancel-voucher`, { reason: result.value.trim() });
+  ElMessage.success("银行流水凭证已撤销，流水已恢复为未入账");
+  await load();
+}
+
 function openBatchVoucherDialog() {
   const unposted = selectedTransactions.value.filter((r) => r.postingStatus === "UNPOSTED");
   if (!unposted.length) {
@@ -822,16 +847,25 @@ onMounted(() => {
           <el-table-column label="余额" align="right" width="130">
             <template #default="{ row }">{{ formatBalance(row.balance) }}</template>
           </el-table-column>
-          <el-table-column label="入账" width="130">
+          <el-table-column label="入账" min-width="200">
             <template #default="{ row }">
-              <el-tag :type="row.postingStatus === 'VOUCHERED' ? 'success' : 'info'">{{ postingLabels[row.postingStatus as PostingStatus] }}</el-tag>
-              <div v-if="row.voucher" class="voucher-link">
-                <el-button link type="primary" size="small" @click="viewVoucher(row.voucher.id)">
-                  {{ row.voucher.voucherNo }}
-                </el-button>
-              </div>
-              <div v-else-if="row.postingStatus === 'UNPOSTED'" class="voucher-link">
-                <el-button link type="primary" size="small" @click="openQuickVoucher(row)">
+              <div class="posting-cell">
+                <el-tag size="small" :type="row.postingStatus === 'VOUCHERED' ? 'success' : 'info'">{{ postingLabels[row.postingStatus as PostingStatus] }}</el-tag>
+                <template v-if="row.voucher">
+                  <el-button link type="primary" size="small" @click="viewVoucher(row.voucher.id)">
+                    {{ row.voucher.voucherNo }}
+                  </el-button>
+                  <el-button
+                    v-if="canManageAccounting && row.voucher.sourceType === 'BANK_TRANSACTION'"
+                    link
+                    type="danger"
+                    size="small"
+                    @click="cancelBankVoucher(row)"
+                  >
+                    撤销凭证
+                  </el-button>
+                </template>
+                <el-button v-else-if="row.postingStatus === 'UNPOSTED'" link type="primary" size="small" @click="openQuickVoucher(row)">
                   + 认领生单
                 </el-button>
               </div>
@@ -943,6 +977,13 @@ onMounted(() => {
 
     <!-- 一键生成凭证对话框 -->
     <el-dialog v-model="quickVoucherVisible" title="基于银行流水生成凭证" width="560px" destroy-on-close>
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 12px"
+        title="提示：若该笔款项已在【费用报销 / 工资管理 / 税务申报】登记单据，请直接去对应模块付款并绑定本流水，避免重复生单。"
+      />
       <div v-if="quickVoucherForm.ruleMatchedHint" style="margin-bottom: 14px;">
         <el-alert
           :title="`已根据 ${quickVoucherForm.ruleMatchedHint} 自动匹配科目与摘要`"
@@ -1199,7 +1240,8 @@ onMounted(() => {
   :deep(.cmb-dialog .el-dialog__footer) { display: flex; flex-wrap: wrap; gap: 8px; }
   :deep(.cmb-dialog .el-dialog__footer .el-button) { flex: 1 1 100%; margin: 0; }
 }
-.voucher-link { margin-top: 4px; }
+.posting-cell { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; white-space: nowrap; }
+.posting-cell :deep(.el-button + .el-button) { margin-left: 0; }
 .amount-in { color: #16a34a; font-weight: 600; }
 .amount-out { color: #dc2626; font-weight: 600; }
 .cmb-help { grid-column: 1 / -1; margin: 0 0 8px; color: #667085; font-size: 12px; }

@@ -4,6 +4,7 @@ import { AI_SUGGESTION_STATUS, VOUCHER_STATUS } from "../../common/status-codes.
 import type { VoucherRepository } from "./voucher.repository.js";
 import { voucherDetailInclude, voucherFilterWhere } from "./voucher-prisma.helpers.js";
 import { getNextVoucherNumber } from "./voucher-numbering.helper.js";
+import { assertAndCleanVoucherReconciliation } from "./voucher-source-cleanup.helper.js";
 import type {
   AiSuggestionForVoucher,
   VoucherActor,
@@ -29,6 +30,7 @@ export class PrismaVoucherRepository implements VoucherRepository {
       select: {
         id: true,
         voucherNo: true,
+        sourceType: true,
         status: true,
         createdById: true,
         summary: true,
@@ -48,11 +50,99 @@ export class PrismaVoucherRepository implements VoucherRepository {
       : null;
   }
 
-  findManagedSource(id: number) {
+  findHistoricalSourceEvent(id: number) {
     return this.prisma.accountingEvent.findFirst({
-      where: { voucherId: id, deletedAt: null },
+      where: { voucherId: id, eventType: { not: "CASHIER_SIGN" } },
       select: { eventType: true, sourceType: true },
     });
+  }
+
+  async findManagedSource(id: number) {
+    const resolved = await this.resolveActiveManagedEvents([id]);
+    const first = resolved.get(id)?.[0];
+    return first
+      ? {
+          eventType: first.eventType,
+          sourceType: first.sourceType,
+          sourceId: first.sourceId,
+          description: first.description,
+        }
+      : null;
+  }
+
+  private async resolveActiveManagedEvents(voucherIds: number[]) {
+    const result = new Map<
+      number,
+      Array<{ eventType: string; sourceType: string | null; sourceId: number | null; description: string | null }>
+    >();
+    if (!voucherIds.length) return result;
+
+    const events = await this.prisma.accountingEvent.findMany({
+      where: { voucherId: { in: voucherIds }, deletedAt: null, eventType: { not: "CASHIER_SIGN" } },
+      select: { voucherId: true, eventType: true, sourceType: true, sourceId: true, description: true },
+      orderBy: { createdAt: "desc" },
+    });
+    if (!events.length) return result;
+
+    const bankIds = [...new Set(
+      events
+        .filter((e) => e.eventType === "BANK_TRANSACTION_VOUCHER_GENERATED" && e.sourceType === "BankTransaction" && e.sourceId)
+        .map((e) => e.sourceId as number),
+    )];
+    const invoiceIds = [...new Set(
+      events
+        .filter((e) => e.eventType === "INVOICE_VOUCHER_GENERATED" && e.sourceType === "Invoice" && e.sourceId)
+        .map((e) => e.sourceId as number),
+    )];
+
+    const [banks, invoices, invoiceSources] = await Promise.all([
+      bankIds.length
+        ? this.prisma.bankTransaction.findMany({
+            where: { id: { in: bankIds }, deletedAt: null },
+            select: { id: true, voucherId: true },
+          })
+        : Promise.resolve([]),
+      invoiceIds.length
+        ? this.prisma.invoice.findMany({
+            where: { id: { in: invoiceIds }, deletedAt: null },
+            select: { id: true, voucherId: true },
+          })
+        : Promise.resolve([]),
+      invoiceIds.length
+        ? this.prisma.voucherSource.findMany({
+            where: { invoiceId: { in: invoiceIds }, voucherId: { in: voucherIds }, deletedAt: null },
+            select: { voucherId: true, invoiceId: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const bankVoucherMap = new Map(banks.map((b) => [b.id, b.voucherId]));
+    const invoiceVoucherMap = new Map(invoices.map((inv) => [inv.id, inv.voucherId]));
+    const activeInvoiceSources = new Set(invoiceSources.map((s) => `${s.voucherId}:${s.invoiceId}`));
+
+    for (const event of events) {
+      if (!event.voucherId) continue;
+      if (event.eventType === "BANK_TRANSACTION_VOUCHER_GENERATED" && event.sourceType === "BankTransaction" && event.sourceId) {
+        if (bankVoucherMap.get(event.sourceId) !== event.voucherId) continue;
+      }
+      if (event.eventType === "INVOICE_VOUCHER_GENERATED" && event.sourceType === "Invoice" && event.sourceId) {
+        const invExists = invoiceVoucherMap.has(event.sourceId);
+        const stillLinked =
+          invoiceVoucherMap.get(event.sourceId) === event.voucherId ||
+          activeInvoiceSources.has(`${event.voucherId}:${event.sourceId}`);
+        if (!invExists || !stillLinked) continue;
+      }
+      const list = result.get(event.voucherId) ?? [];
+      list.push({
+        eventType: event.eventType,
+        sourceType: event.sourceType,
+        sourceId: event.sourceId,
+        description: event.description,
+      });
+      result.set(event.voucherId, list);
+    }
+
+    return result;
   }
 
   async findOperationMode(): Promise<"SIMPLE" | "STANDARD"> {
@@ -209,16 +299,36 @@ export class PrismaVoucherRepository implements VoucherRepository {
 
   async list(filter: VoucherFilter) {
     const where = voucherFilterWhere(filter);
-    const [items, total] = await this.prisma.$transaction([
+    const [rawItems, total] = await this.prisma.$transaction([
       this.prisma.voucher.findMany({
         where,
-        include: { _count: { select: { entries: true, attachments: true, accountingEvents: { where: { deletedAt: null } } } }, reviewer: { select: { id: true, displayName: true } }, postedBy: { select: { id: true, displayName: true } }, voidBy: { select: { id: true, displayName: true } }, period: { select: { id: true, periodCode: true, status: true } } },
+        include: {
+          _count: { select: { entries: true, attachments: true, accountingEvents: { where: { deletedAt: null, eventType: { not: "CASHIER_SIGN" } } } } },
+          reviewer: { select: { id: true, displayName: true } },
+          postedBy: { select: { id: true, displayName: true } },
+          voidBy: { select: { id: true, displayName: true } },
+          period: { select: { id: true, periodCode: true, status: true } },
+        },
         orderBy: [{ voucherDate: "desc" }, { sequenceNo: "desc" }],
         skip: (filter.page - 1) * filter.pageSize,
         take: filter.pageSize,
       }),
       this.prisma.voucher.count({ where }),
     ]);
+    const activeMap = await this.resolveActiveManagedEvents(rawItems.map((item) => item.id));
+    const items = rawItems.map((item) => {
+      const isVoid = item.status === VOUCHER_STATUS.VOID;
+      const activeEvents = isVoid ? [] : (activeMap.get(item.id) ?? []);
+      const primary = activeEvents[0] ?? null;
+      return {
+        ...item,
+        _count: {
+          ...item._count,
+          accountingEvents: activeEvents.length,
+        },
+        managedSource: primary,
+      };
+    });
     return { items, total };
   }
 
@@ -267,6 +377,19 @@ export class PrismaVoucherRepository implements VoucherRepository {
         where: { voucherId: current.id, deletedAt: null },
         select: { bankTransactionId: true, invoiceId: true },
       });
+      if (to === VOUCHER_STATUS.VOID || (current.status === VOUCHER_STATUS.POSTED && to === VOUCHER_STATUS.PENDING)) {
+        await assertAndCleanVoucherReconciliation(tx, current.id, {
+          clearBankTransactions: true,
+          clearVoucherSources: to === VOUCHER_STATUS.VOID,
+          now,
+        });
+      }
+      if (to === VOUCHER_STATUS.VOID) {
+        await tx.accountingEvent.updateMany({
+          where: { voucherId: current.id, deletedAt: null, eventType: { not: "CASHIER_SIGN" } },
+          data: { deletedAt: now },
+        });
+      }
       if (to === VOUCHER_STATUS.VOID && sources.length) {
         const bankIds = sources.flatMap(source => source.bankTransactionId ? [source.bankTransactionId] : []);
         const invoiceIds = sources.flatMap(source => source.invoiceId ? [source.invoiceId] : []);

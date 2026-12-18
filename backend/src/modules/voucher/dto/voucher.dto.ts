@@ -127,6 +127,17 @@ export const VoucherSchema = Type.Object({
   voidBy: Type.Optional(Type.Union([Type.Object({ id: Type.Integer({ minimum: 1 }), displayName: Type.String() }), Type.Null()])),
   period: Type.Optional(Type.Object({ id: Type.Integer({ minimum: 1 }), periodCode: Type.String(), status: Type.Integer({ minimum: 0, maximum: 2 }) })),
   _count: Type.Optional(Type.Object({ entries: Type.Integer(), attachments: Type.Integer(), accountingEvents: Type.Optional(Type.Integer()) })),
+  managedSource: Type.Optional(
+    Type.Union([
+      Type.Object({
+        eventType: Type.String(),
+        sourceType: Type.Union([Type.String(), Type.Null()]),
+        sourceId: Type.Union([Type.Integer(), Type.Null()]),
+        description: Type.Union([Type.String(), Type.Null()]),
+      }),
+      Type.Null(),
+    ]),
+  ),
 });
 export const VoucherDetailSchema = Type.Object({
   ...VoucherFields,
@@ -142,7 +153,40 @@ export const VoucherDetailSchema = Type.Object({
       voucherId: Type.Integer({ minimum: 1 }),
       bankTransactionId: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
       invoiceId: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
+      bankTransaction: Type.Optional(
+        Type.Union([
+          Type.Object({
+            id: Type.Integer({ minimum: 1 }),
+            transactionNo: Type.Union([Type.String(), Type.Null()]),
+            summary: Type.Union([Type.String(), Type.Null()]),
+            voucherId: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
+          }),
+          Type.Null(),
+        ]),
+      ),
+      invoice: Type.Optional(
+        Type.Union([
+          Type.Object({
+            id: Type.Integer({ minimum: 1 }),
+            invoiceNumber: Type.String(),
+            voucherId: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
+          }),
+          Type.Null(),
+        ]),
+      ),
     }),
+  ),
+  accountingEvents: Type.Optional(
+    Type.Array(
+      Type.Object({
+        id: Type.Integer({ minimum: 1 }),
+        eventType: Type.String(),
+        sourceType: Type.Union([Type.String(), Type.Null()]),
+        sourceId: Type.Union([Type.Integer(), Type.Null()]),
+        description: Type.Union([Type.String(), Type.Null()]),
+        createdAt: Type.String({ format: "date-time" }),
+      }),
+    ),
   ),
 });
 

@@ -85,6 +85,7 @@ export const BankTransactionSchema = Type.Object({
       id: Type.Integer({ minimum: 1 }),
       voucherNo: Type.String(),
       status: Type.Integer(),
+      sourceType: Type.Optional(Type.String()),
     }),
     Type.Null(),
   ]),
@@ -136,3 +137,8 @@ export const BankGenerateVoucherBodySchema = Type.Object({
   summary: Type.Optional(Type.String({ maxLength: 500 })),
 });
 export type BankGenerateVoucherBody = Static<typeof BankGenerateVoucherBodySchema>;
+
+export const BankCancelVoucherBodySchema = Type.Object({
+  reason: Type.String({ minLength: 1, maxLength: 500 }),
+});
+export type BankCancelVoucherBody = Static<typeof BankCancelVoucherBodySchema>;

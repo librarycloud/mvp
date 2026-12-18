@@ -47,12 +47,27 @@ function openDisposal(row: any) { detail.value = row; disposalForm.value = { dis
 async function dispose() {
   if (!detail.value) return;
   try {
-    await ElMessageBox.confirm(`确认要${disposalForm.value.disposalType === 'SALE' ? '出售' : '报废'}该资产吗？此操作不可撤销，将生成处置凭证并核销资产。`, '确认处置', { type: 'warning', confirmButtonText: '确认处置', cancelButtonText: '取消' });
+    await ElMessageBox.confirm(`确认要${disposalForm.value.disposalType === 'SALE' ? '出售' : '报废'}该资产吗？将生成处置凭证并核销资产。`, '确认处置', { type: 'warning', confirmButtonText: '确认处置', cancelButtonText: '取消' });
   } catch {
     return;
   }
   await api.post(`/fixed-assets/${detail.value.id}/disposal`, disposalForm.value);
   disposalDialog.value = false;
+  detail.value = await api.get(`/fixed-assets/${detail.value.id}`);
+  await load();
+}
+async function cancelDisposal() {
+  if (!detail.value) return;
+  let result: { value: string };
+  try {
+    result = await ElMessageBox.prompt("撤销后将作废处置凭证并恢复资产卡片为启用状态，请输入原因：", "撤销资产处置", {
+      inputValidator: (v) => Boolean(v?.trim()) || "撤销原因不能为空",
+    });
+  } catch {
+    return;
+  }
+  await api.post(`/fixed-assets/${detail.value.id}/disposal/cancel`, { reason: result.value });
+  ElMessage.success("已撤销资产处置并恢复资产卡片");
   detail.value = await api.get(`/fixed-assets/${detail.value.id}`);
   await load();
 }
@@ -117,15 +132,37 @@ async function saveDeferred() {
   await api.post("/deferred-expenses", {
     expenseNo: deferredForm.value.expenseNo,
     name: deferredForm.value.name.trim(),
-    totalAmount: deferredForm.value.totalAmount,
+    originalValue: String(deferredForm.value.totalAmount),
     startDate: deferredForm.value.startDate,
-    totalPeriods: Number(deferredForm.value.totalPeriods),
+    usefulLifeMonths: Number(deferredForm.value.totalPeriods),
     expenseAccountId: deferredForm.value.expenseAccountId ? Number(deferredForm.value.expenseAccountId) : undefined,
     description: deferredForm.value.description,
   });
   ElMessage.success("长期待摊费用登记成功");
   deferredDialog.value = false;
   await loadDeferred();
+}
+const deferredDetailVisible = ref(false);
+const activeDeferred = ref<any>(null);
+function openDeferredDetail(row: any) {
+  activeDeferred.value = row;
+  deferredDetailVisible.value = true;
+}
+async function cancelDeferredRecord(rec: any) {
+  let result: { value: string };
+  try {
+    result = await ElMessageBox.prompt("撤销后将作废本期摊销凭证并恢复未摊销金额，请输入撤销原因：", "撤销摊销凭证", {
+      inputValidator: (v) => Boolean(v?.trim()) || "撤销原因不能为空",
+    });
+  } catch {
+    return;
+  }
+  await api.post(`/deferred-expenses/records/${rec.id}/cancel`, { reason: result.value });
+  ElMessage.success("已撤销该期摊销并作废关联凭证");
+  await loadDeferred();
+  if (activeDeferred.value) {
+    activeDeferred.value = deferredExpenses.value.find((d: any) => d.id === activeDeferred.value.id) ?? null;
+  }
 }
 
 async function executeAmortize() {
@@ -218,43 +255,69 @@ onMounted(() => {
     <template v-else>
       <el-card shadow="never">
         <el-table table-layout="auto" v-loading="deferredLoading" :data="deferredExpenses" stripe border>
-          <el-table-column prop="expenseNo" label="费用编号" width="130" />
+          <el-table-column prop="assetNo" label="费用编号" width="130" />
           <el-table-column prop="name" label="费用项目名称" min-width="160" show-overflow-tooltip />
-          <el-table-column prop="totalAmount" label="原值金额" align="right" width="120">
-            <template #default="{ row }"><b>¥{{ money(row.totalAmount) }}</b></template>
+          <el-table-column label="原值金额" align="right" width="120">
+            <template #default="{ row }"><b>¥{{ money(row.originalValue) }}</b></template>
           </el-table-column>
-          <el-table-column prop="amortizedAmount" label="已摊销" align="right" width="110">
-            <template #default="{ row }"><span style="color: #67c23a;">¥{{ money(row.amortizedAmount) }}</span></template>
+          <el-table-column label="已摊销" align="right" width="110">
+            <template #default="{ row }"><span style="color: #67c23a;">¥{{ money(row.accumulatedDepreciation) }}</span></template>
           </el-table-column>
-          <el-table-column prop="remainingAmount" label="剩余未摊销" align="right" width="120">
-            <template #default="{ row }"><span style="color: #409eff; font-weight: 600;">¥{{ money(row.remainingAmount) }}</span></template>
+          <el-table-column label="剩余未摊销" align="right" width="120">
+            <template #default="{ row }"><span style="color: #409eff; font-weight: 600;">¥{{ money(row.netValue) }}</span></template>
           </el-table-column>
           <el-table-column label="摊销进度" width="110" align="center">
             <template #default="{ row }">
-              <el-tag size="small">{{ row.amortizedPeriods }} / {{ row.totalPeriods }} 期</el-tag>
+              <el-tag size="small">{{ (row.depreciationRecords ?? []).filter((r: any) => r.status === 2).length }} / {{ row.usefulLifeMonths }} 期</el-tag>
             </template>
           </el-table-column>
-          <el-table-column prop="monthlyAmortization" label="每期摊销额" align="right" width="120">
-            <template #default="{ row }">¥{{ money(row.monthlyAmortization) }}</template>
+          <el-table-column label="月摊销额" align="right" width="120">
+            <template #default="{ row }">¥{{ money(Number(row.originalValue || 0) / Math.max(1, Number(row.usefulLifeMonths || 1))) }}</template>
           </el-table-column>
-          <el-table-column prop="startDate" label="开始日期" width="110">
-            <template #default="{ row }">{{ String(row.startDate).slice(0, 10) }}</template>
+          <el-table-column label="开始日期" width="110">
+            <template #default="{ row }">{{ String(row.startUseDate).slice(0, 10) }}</template>
           </el-table-column>
           <el-table-column label="费用归集科目" min-width="160" show-overflow-tooltip>
             <template #default="{ row }">
-              <span v-if="row.expenseAccount">{{ row.expenseAccount.code }} {{ row.expenseAccount.name }}</span>
+              <span v-if="row.depreciationExpenseAccount">{{ row.depreciationExpenseAccount.code }} {{ row.depreciationExpenseAccount.name }}</span>
               <span v-else style="color: #909399;">6602 管理费用</span>
             </template>
           </el-table-column>
           <el-table-column label="状态" width="90" align="center">
             <template #default="{ row }">
-              <el-tag :type="row.status === 'AMORTIZING' ? 'success' : 'info'" size="small">
-                {{ row.status === 'AMORTIZING' ? '摊销中' : row.status === 'COMPLETED' ? '已摊毕' : '待处理' }}
+              <el-tag :type="Number(row.netValue) > 0 ? 'success' : 'info'" size="small">
+                {{ Number(row.netValue) > 0 ? '摊销中' : '已摊毕' }}
               </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="110" align="center">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click="openDeferredDetail(row)">摊销明细</el-button>
             </template>
           </el-table-column>
         </el-table>
       </el-card>
+      <el-drawer v-model="deferredDetailVisible" title="待摊费用摊销明细" size="560px">
+        <template v-if="activeDeferred">
+          <el-descriptions :column="2" border style="margin-bottom: 14px">
+            <el-descriptions-item label="编号">{{ activeDeferred.assetNo }}</el-descriptions-item>
+            <el-descriptions-item label="名称">{{ activeDeferred.name }}</el-descriptions-item>
+            <el-descriptions-item label="原值">¥{{ money(activeDeferred.originalValue) }}</el-descriptions-item>
+            <el-descriptions-item label="剩余未摊销">¥{{ money(activeDeferred.netValue) }}</el-descriptions-item>
+          </el-descriptions>
+          <el-table :data="activeDeferred.depreciationRecords || []" size="small" stripe>
+            <el-table-column label="期间"><template #default="{ row }">{{ row.period?.periodCode ?? '-' }}</template></el-table-column>
+            <el-table-column label="摊销金额" align="right"><template #default="{ row }">¥{{ money(row.amount) }}</template></el-table-column>
+            <el-table-column label="凭证号"><template #default="{ row }">{{ row.voucher?.voucherNo ?? '-' }}</template></el-table-column>
+            <el-table-column label="状态" width="80"><template #default="{ row }"><el-tag size="small" :type="row.status === 2 ? 'success' : 'danger'">{{ row.status === 2 ? '已记账' : '已撤销' }}</el-tag></template></el-table-column>
+            <el-table-column label="操作" width="90">
+              <template #default="{ row }">
+                <el-button v-if="row.status === 2" link type="danger" size="small" @click="cancelDeferredRecord(row)">撤销摊销</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </template>
+      </el-drawer>
     </template>
   </div>
 
@@ -297,6 +360,6 @@ onMounted(() => {
     </template>
   </el-dialog>
   <el-dialog v-model="dialog" :title="editingId ? '编辑固定资产' : '新增固定资产'" width="620px"><el-form label-width="110px"><el-form-item label="资产编号"><el-input v-model="form.assetNo"/></el-form-item><el-form-item label="资产名称"><el-input v-model="form.name"/></el-form-item><el-form-item label="资产类别"><el-select v-model="form.category" filterable allow-create default-first-option placeholder="请选择资产类别" style="width:100%"><el-option v-for="category in assetCategories" :key="category" :label="category" :value="category"/></el-select><div style="font-size:12px; color:#909399; line-height:1.5; margin-top:6px;">企业所得税最低年限提示：{{ usefulLifeGuidance }} 供税务折旧参考，请结合资产性质和适用政策核定。</div></el-form-item><el-form-item label="购买日期"><el-date-picker v-model="form.purchaseDate" value-format="YYYY-MM-DD"/></el-form-item><el-form-item label="启用日期"><el-date-picker v-model="form.startUseDate" value-format="YYYY-MM-DD"/></el-form-item><el-form-item label="原值"><el-input v-model="form.originalValue"/></el-form-item><el-form-item label="残值率"><el-input v-model="form.residualRate"/></el-form-item><el-form-item label="折旧年限（月）"><el-input-number v-model="form.usefulLifeMonths" :min="1"/></el-form-item><el-form-item label="折旧方法"><el-select v-model="form.depreciationMethod" style="width:100%"><el-option label="年限平均法 (直线法)" value="STRAIGHT_LINE"/><el-option label="双倍余额递减法 (加速折旧)" value="DOUBLE_DECLINING"/><el-option label="年数总和法 (加速折旧)" value="SUM_OF_YEARS"/></el-select></el-form-item><el-form-item label="折旧费用科目"><el-select v-model="form.depreciationExpenseAccountId" clearable filterable placeholder="未选择时使用计提页面默认科目" style="width:100%"><el-option v-for="account in depreciationExpenseAccounts" :key="account.id" :label="`${account.code} ${account.name}`" :value="account.id"/></el-select></el-form-item><el-form-item label="使用部门"><el-input v-model="form.department"/></el-form-item><el-form-item label="保管人"><el-input v-model="form.custodian"/></el-form-item></el-form><template #footer><el-button @click="dialog=false">取消</el-button><el-button type="primary" @click="save">保存</el-button></template></el-dialog>
-  <el-drawer v-model="detailDialog" title="固定资产详情" size="55%"><template v-if="detail"><el-descriptions :column="2" border><el-descriptions-item label="资产">{{ detail.assetNo }} {{ detail.name }}</el-descriptions-item><el-descriptions-item label="状态">{{ labels[detail.status] ?? detail.status }}</el-descriptions-item><el-descriptions-item label="原值">{{ money(detail.originalValue) }}</el-descriptions-item><el-descriptions-item label="净值">{{ money(detail.netValue) }}</el-descriptions-item></el-descriptions><h3>附件</h3><input type="file" accept=".pdf,.xml,image/*" @change="upload"/><el-table table-layout="auto" :data="attachments" size="small"><el-table-column prop="attachment.originalName" label="文件名"/><el-table-column prop="relationType" label="类型"/></el-table><h3>处置记录</h3><el-table :data="detail.disposals || []" size="small"><el-table-column prop="disposalDate" label="处置日期"/><el-table-column prop="disposalType" label="方式"/><el-table-column prop="proceeds" label="处置收入" :formatter="moneyFormatter"/><el-table-column prop="netBookValue" label="账面净值" :formatter="moneyFormatter"/><el-table-column prop="gainLoss" label="处置损益" :formatter="moneyFormatter"/><el-table-column label="凭证"><template #default="scope">{{ scope.row.voucher?.voucherNo || "-" }}</template></el-table-column></el-table><h3>折旧明细</h3><el-table table-layout="auto" :data="detail.depreciationRecords" size="small"><el-table-column prop="period.periodCode" label="期间"/><el-table-column prop="amount" label="金额" :formatter="moneyFormatter"/><el-table-column label="状态"><template #default="scope">{{ postingLabels[scope.row.status] ?? scope.row.status }}</template></el-table-column><el-table-column prop="voucher.voucherNo" label="凭证"/></el-table></template></el-drawer>
+  <el-drawer v-model="detailDialog" title="固定资产详情" size="55%"><template v-if="detail"><el-descriptions :column="2" border><el-descriptions-item label="资产">{{ detail.assetNo }} {{ detail.name }}</el-descriptions-item><el-descriptions-item label="状态">{{ labels[detail.status] ?? detail.status }}</el-descriptions-item><el-descriptions-item label="原值">{{ money(detail.originalValue) }}</el-descriptions-item><el-descriptions-item label="净值">{{ money(detail.netValue) }}</el-descriptions-item></el-descriptions><h3>附件</h3><input type="file" accept=".pdf,.xml,image/*" @change="upload"/><el-table table-layout="auto" :data="attachments" size="small"><el-table-column prop="attachment.originalName" label="文件名"/><el-table-column prop="relationType" label="类型"/></el-table><div style="display:flex;justify-content:space-between;align-items:center;"><h3>处置记录</h3><el-button v-if="detail.disposals?.length" size="small" type="danger" plain @click="cancelDisposal">撤销处置</el-button></div><el-table :data="detail.disposals || []" size="small"><el-table-column prop="disposalDate" label="处置日期"/><el-table-column prop="disposalType" label="方式"/><el-table-column prop="proceeds" label="处置收入" :formatter="moneyFormatter"/><el-table-column prop="netBookValue" label="账面净值" :formatter="moneyFormatter"/><el-table-column prop="gainLoss" label="处置损益" :formatter="moneyFormatter"/><el-table-column label="凭证"><template #default="scope">{{ scope.row.voucher?.voucherNo || "-" }}</template></el-table-column></el-table><h3>折旧明细</h3><el-table table-layout="auto" :data="detail.depreciationRecords" size="small"><el-table-column prop="period.periodCode" label="期间"/><el-table-column prop="amount" label="金额" :formatter="moneyFormatter"/><el-table-column label="状态"><template #default="scope">{{ postingLabels[scope.row.status] ?? scope.row.status }}</template></el-table-column><el-table-column prop="voucher.voucherNo" label="凭证"/></el-table></template></el-drawer>
   <el-dialog v-model="disposalDialog" title="固定资产处置" width="500px"><el-form label-width="100px"><el-form-item label="处置方式"><el-select v-model="disposalForm.disposalType"><el-option label="报废" value="DISCARD"/><el-option label="出售" value="SALE"/></el-select></el-form-item><el-form-item label="处置日期"><el-date-picker v-model="disposalForm.disposalDate" value-format="YYYY-MM-DD"/></el-form-item><el-form-item label="处置收入"><el-input v-model="disposalForm.proceeds"/></el-form-item><el-form-item label="收款科目"><el-select v-model="disposalForm.proceedsAccountId" filterable clearable><el-option v-for="account in accounts" :key="account.id" :label="`${account.code} ${account.name}`" :value="account.id"/></el-select></el-form-item><el-form-item label="损益科目"><el-select v-model="disposalForm.gainLossAccountId" filterable><el-option v-for="account in accounts" :key="account.id" :label="`${account.code} ${account.name}`" :value="account.id"/></el-select></el-form-item><el-form-item label="原因"><el-input v-model="disposalForm.reason" type="textarea" maxlength="500" show-word-limit/></el-form-item></el-form><template #footer><el-button @click="disposalDialog=false">取消</el-button><el-button type="primary" @click="dispose">保存并生成凭证</el-button></template></el-dialog>
 </template>

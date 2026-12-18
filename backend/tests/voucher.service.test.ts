@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { VoucherService } from "../src/modules/voucher/voucher.service.js";
+import { PrismaVoucherRepository } from "../src/modules/voucher/prisma-voucher.repository.js";
 import { AccountingPeriodService } from "../src/modules/accounting-period/accounting-period.service.js";
 import type { VoucherEntryInput } from "../src/modules/voucher/voucher.types.js";
 import { MemoryFileStorage } from "./helpers/memory-file-storage.js";
@@ -292,6 +293,45 @@ describe("VoucherService", () => {
       openingBalance: "1000",
       closingBalance: "1300",
     });
+  });
+
+  it("ignores CASHIER_SIGN and orphaned bank/invoice events when checking active managed sources", async () => {
+    const prisma: any = {
+      accountingEvent: {
+        findMany: vi.fn().mockResolvedValue([
+          { voucherId: 10, eventType: "BANK_TRANSACTION_VOUCHER_GENERATED", sourceType: "BankTransaction", sourceId: 501, description: "流水认领" },
+          { voucherId: 11, eventType: "BANK_TRANSACTION_VOUCHER_GENERATED", sourceType: "BankTransaction", sourceId: 502, description: "已解绑流水" },
+          { voucherId: 12, eventType: "INVOICE_VOUCHER_GENERATED", sourceType: "Invoice", sourceId: 601, description: "已解绑发票" },
+        ]),
+      },
+      bankTransaction: {
+        findMany: vi.fn().mockResolvedValue([
+          { id: 501, voucherId: 10 },
+          { id: 502, voucherId: null },
+        ]),
+      },
+      invoice: {
+        findMany: vi.fn().mockResolvedValue([
+          { id: 601, voucherId: null },
+        ]),
+      },
+      voucherSource: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+    };
+    const repo = new PrismaVoucherRepository(prisma);
+    await expect(repo.findManagedSource(10)).resolves.toMatchObject({
+      eventType: "BANK_TRANSACTION_VOUCHER_GENERATED",
+      sourceType: "BankTransaction",
+      sourceId: 501,
+    });
+    await expect(repo.findManagedSource(11)).resolves.toBeNull();
+    await expect(repo.findManagedSource(12)).resolves.toBeNull();
+    expect(prisma.accountingEvent.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ eventType: { not: "CASHIER_SIGN" } }),
+      }),
+    );
   });
 });
 

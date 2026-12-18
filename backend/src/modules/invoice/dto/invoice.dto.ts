@@ -99,6 +99,7 @@ const LinkedVoucherSchema = Type.Object({
   voucherDate: Type.String({ format: "date-time" }),
   postingDate: Type.String({ format: "date-time" }),
   status: Type.Integer({ minimum: 0, maximum: 3 }),
+  sourceType: Type.Optional(Type.String()),
   summary: Type.String(),
   totalDebit: Type.String(),
   totalCredit: Type.String(),

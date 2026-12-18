@@ -10,5 +10,6 @@ export class FixedAssetController {
   update = async (r: FastifyRequest<{ Params: { id: number }; Body: any }>, p: FastifyReply) => sendSuccess(p, await this.service.update(r.params.id, r.body, { actorId: Number(r.user.sub), role: r.user.role }), "固定资产修改成功");
   status = async (r: FastifyRequest<{ Params: { id: number }; Body: { status: number | string } }>, p: FastifyReply) => sendSuccess(p, await this.service.changeStatus(r.params.id, Number(r.body.status), { actorId: Number(r.user.sub), role: r.user.role }));
   dispose = async (r: FastifyRequest<{ Params: { id: number }; Body: { disposalType: string; disposalDate: string; proceeds?: string; reason?: string; proceedsAccountId?: number; gainLossAccountId?: number } }>, p: FastifyReply) => sendSuccess(p, await this.service.dispose(r.params.id, r.body, { actorId: Number(r.user.sub), role: r.user.role }), "固定资产处置凭证已生成", 201);
+  cancelDisposal = async (r: FastifyRequest<{ Params: { id: number }; Body: { reason: string } }>, p: FastifyReply) => sendSuccess(p, await this.service.cancelDisposal(r.params.id, r.body.reason, { actorId: Number(r.user.sub), role: r.user.role }), "已撤销资产处置并恢复资产卡片状态");
   disposals = async (r: FastifyRequest<{ Params: { id: number } }>, p: FastifyReply) => sendSuccess(p, await this.service.disposals(r.params.id));
 }

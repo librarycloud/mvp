@@ -272,4 +272,45 @@ describe("TaxService", () => {
     await expect(new TaxService(prisma).accrueSurcharges(5, { actorId: 1, role: "ADMIN" })).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
     expect(tx.taxDeclaration.findFirst).not.toHaveBeenCalled();
   });
+
+  it("cancels tax payment by voiding its voucher, unlinking bank tx, and reverting PAID declaration status", async () => {
+    const voucherUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const eventUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const bankUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const paymentDelete = vi.fn().mockResolvedValue({});
+    const declUpdate = vi.fn().mockResolvedValue({});
+    const tx = {
+      $queryRaw: vi.fn(),
+      taxPayment: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: 9,
+          declarationId: 3,
+          amount: new Prisma.Decimal("500"),
+          bankTransactionId: 88,
+          voucherId: 700,
+          declaration: { id: 3, status: "PAID" },
+          voucher: { id: 700, voucherNo: "2026-000700", periodId: 5, status: 2 },
+        }),
+        delete: paymentDelete,
+      },
+      voucher: { updateMany: voucherUpdateMany },
+      accountingEvent: { updateMany: eventUpdateMany },
+      bankTransaction: { updateMany: bankUpdateMany },
+      taxDeclaration: {
+        update: declUpdate,
+        findFirst: vi.fn().mockResolvedValue({ id: 3, status: "DECLARED", lines: [], payments: [] }),
+      },
+      auditLog: { create: vi.fn() },
+    };
+    const prisma = { $transaction: vi.fn(async (work: any) => work(tx)) } as any;
+    const periods = { assertVoucherOperation: vi.fn().mockResolvedValue(undefined) } as any;
+    const res = await new TaxService(prisma, periods).cancelPayment(9, "重复缴款", { actorId: 1, role: "ADMIN" });
+
+    expect(voucherUpdateMany).toHaveBeenCalled();
+    expect(eventUpdateMany).toHaveBeenCalled();
+    expect(bankUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { voucherId: null } }));
+    expect(paymentDelete).toHaveBeenCalledWith({ where: { id: 9 } });
+    expect(declUpdate).toHaveBeenCalledWith({ where: { id: 3 }, data: { status: "DECLARED" } });
+    expect(res).toMatchObject({ id: 3, status: "DECLARED" });
+  });
 });

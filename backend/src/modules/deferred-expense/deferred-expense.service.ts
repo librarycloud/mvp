@@ -1,8 +1,11 @@
 import { Prisma, type PrismaClient } from "../../generated/prisma/client.js";
 import { AppError } from "../../common/errors/app-error.js";
-import { FIXED_ASSET_STATUS, POSTING_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
+import { ACCOUNTING_PERIOD_STATUS, FIXED_ASSET_STATUS, POSTING_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { AccountingPeriodResolver } from "../accounting-period/accounting-period.types.js";
+import { canManageAccounting } from "../../common/auth/authorization.js";
+import type { AuthRole } from "../auth/auth.types.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
+import { softDeleteVoucherEvents } from "../voucher/voucher-source-cleanup.helper.js";
 import type { CreateDeferredExpenseInput, DeferredExpenseFilter } from "./deferred-expense.types.js";
 
 const ZERO = new Prisma.Decimal(0);
@@ -128,9 +131,16 @@ export class DeferredExpenseService {
   }
 
   async amortize(periodId: number, actor: { actorId: number; role: string }) {
+    if (this.periods) await this.periods.assertVoucherOperation(periodId);
     return this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM accounting_periods WHERE id = ${periodId} AND deleted_at IS NULL FOR UPDATE`;
+      }
       const period = await tx.accountingPeriod.findUnique({ where: { id: periodId } });
       if (!period) throw new AppError("ACCOUNTING_PERIOD_NOT_FOUND", "会计期间不存在", 404);
+      if (period.status !== undefined && period.status !== ACCOUNTING_PERIOD_STATUS.OPEN) {
+        throw new AppError("PERIOD_CLOSED", "该会计期间已关账，不能计提摊销", 409);
+      }
 
       const assets = await tx.fixedAsset.findMany({
         where: {
@@ -157,7 +167,7 @@ export class DeferredExpenseService {
         const exists = await tx.depreciationRecord.findUnique({
           where: { assetId_periodId: { assetId: asset.id, periodId } },
         });
-        if (exists) {
+        if (exists && exists.status === POSTING_STATUS.POSTED && !exists.deletedAt) {
           skipped++;
           continue;
         }
@@ -224,18 +234,7 @@ export class DeferredExpenseService {
           },
         });
 
-        const record = await tx.depreciationRecord.create({
-          data: {
-            assetId: asset.id,
-            periodId: period.id,
-            amount,
-            status: POSTING_STATUS.POSTED,
-            voucherId: voucher.id,
-            createdById: actor.actorId,
-          },
-        });
-
-        await tx.accountingEvent.create({
+        const event = await tx.accountingEvent.create({
           data: {
             eventType: "DEFERRED_EXPENSE_AMORTIZATION",
             sourceType: "DeferredExpense",
@@ -245,6 +244,31 @@ export class DeferredExpenseService {
             createdById: actor.actorId,
           },
         });
+
+        if (exists) {
+          await tx.depreciationRecord.update({
+            where: { id: exists.id },
+            data: {
+              amount,
+              status: POSTING_STATUS.POSTED,
+              voucherId: voucher.id,
+              eventId: event.id,
+              deletedAt: null,
+            },
+          });
+        } else {
+          await tx.depreciationRecord.create({
+            data: {
+              assetId: asset.id,
+              periodId: period.id,
+              amount,
+              status: POSTING_STATUS.POSTED,
+              voucherId: voucher.id,
+              eventId: event.id,
+              createdById: actor.actorId,
+            },
+          });
+        }
 
         generated.push({
           assetNo: asset.assetNo,
@@ -260,6 +284,65 @@ export class DeferredExpenseService {
         skippedCount: skipped,
         generated,
       };
+    });
+  }
+
+  async cancelAmortization(recordId: number, reason: string, actor: { actorId: number; role: string }) {
+    if (!canManageAccounting(actor.role as AuthRole)) {
+      throw new AppError("FORBIDDEN", "仅管理员或财务主管可以撤销待摊费用摊销凭证", 403);
+    }
+    const trimmed = reason.trim();
+    if (!trimmed || trimmed.length > 500) {
+      throw new AppError("INVALID_VOID_REASON", "撤销原因不能为空且不能超过500字", 400);
+    }
+    return this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM depreciation_records WHERE id = ${recordId} AND deleted_at IS NULL FOR UPDATE`;
+      }
+      const record = await tx.depreciationRecord.findFirst({
+        where: { id: recordId, deletedAt: null, asset: { category: "DEFERRED_EXPENSE", deletedAt: null } },
+        include: { asset: true },
+      });
+      if (!record) throw new AppError("DEFERRED_EXPENSE_RECORD_NOT_FOUND", "待摊摊销记录不存在", 404);
+      if (record.status !== POSTING_STATUS.POSTED || !record.voucherId) {
+        throw new AppError("DEFERRED_EXPENSE_NOT_POSTED", "该摊销记录未记账或已撤销", 409);
+      }
+      if (this.periods) await this.periods.assertVoucherOperation(record.periodId);
+      const updatedCount = await tx.depreciationRecord.updateMany({
+        where: { id: recordId, status: POSTING_STATUS.POSTED, deletedAt: null },
+        data: { status: VOUCHER_STATUS.VOID },
+      });
+      if (updatedCount.count !== 1) throw new AppError("DEFERRED_EXPENSE_STATE_CONFLICT", "摊销记录状态已发生变化", 409);
+
+      const now = new Date();
+      await tx.voucher.update({
+        where: { id: record.voucherId },
+        data: { status: VOUCHER_STATUS.VOID, voidById: actor.actorId, voidAt: now, voidReason: trimmed },
+      });
+      await softDeleteVoucherEvents(tx, record.voucherId, { now });
+
+      const nextAcc = Prisma.Decimal.max(ZERO, record.asset.accumulatedDepreciation.minus(record.amount));
+      const nextNet = record.asset.originalValue.minus(nextAcc);
+      await tx.fixedAsset.update({
+        where: { id: record.assetId },
+        data: {
+          accumulatedDepreciation: nextAcc,
+          netValue: nextNet,
+          status: nextNet.greaterThan(0) ? FIXED_ASSET_STATUS.ACTIVE : FIXED_ASSET_STATUS.DISCARDED,
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.actorId,
+          action: "UPDATE",
+          resourceType: "DeferredExpense",
+          resourceId: record.assetId,
+          description: `撤销长期待摊费用摊销记录 #${recordId}`,
+          beforeData: { recordId, status: POSTING_STATUS.POSTED },
+          afterData: { recordId, status: VOUCHER_STATUS.VOID, reason: trimmed },
+        },
+      });
+      return { id: recordId, status: VOUCHER_STATUS.VOID };
     });
   }
 }

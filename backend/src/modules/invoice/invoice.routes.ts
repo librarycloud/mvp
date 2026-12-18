@@ -95,6 +95,27 @@ export async function invoiceRoutes(app: FastifyInstance, options: { controller:
   app.post("/:id/red-letter", { preHandler: authenticateAdmin, schema: { tags: ["电子发票"], summary: "关联红字发票", security: [{ bearerAuth: [] }], params: InvoiceParamsSchema, body: Type.Object({ redInvoiceId: Type.Integer({ minimum: 1 }) }) }, handler: options.controller.linkRedLetter });
   app.post("/:id/vouchers", { preHandler: authenticateAdmin, schema: { tags: ["电子发票"], summary: "关联已有记账凭证", security: [{ bearerAuth: [] }], params: InvoiceParamsSchema, body: InvoiceVoucherBodySchema, response: { 200: success(InvoiceDetailSchema) } }, handler: options.controller.linkVoucher });
   app.delete("/:id/vouchers/:voucherId", { preHandler: authenticateAdmin, schema: { tags: ["电子发票"], summary: "解除已有凭证关联", security: [{ bearerAuth: [] }], params: InvoiceVoucherParamsSchema, response: { 200: success(InvoiceDetailSchema) } }, handler: options.controller.unlinkVoucher });
+  app.post("/:id/cancel-voucher", {
+    preHandler: authenticateEditor,
+    schema: {
+      tags: ["电子发票"],
+      summary: "撤销并作废发票自动生成的凭证",
+      security: [{ bearerAuth: [] }],
+      params: InvoiceParamsSchema,
+      body: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 500 }) }, { additionalProperties: false }),
+      response: {
+        200: success(
+          Type.Object({
+            invoiceId: Type.Integer({ minimum: 1 }),
+            voidedVoucherId: Type.Integer({ minimum: 1 }),
+            voidedVoucherNo: Type.String(),
+            status: Type.Literal("CANCELLED"),
+          }),
+        ),
+      },
+    },
+    handler: options.controller.cancelVoucher,
+  });
   app.post("/:id/generate-voucher", {
     preHandler: authenticateEditor,
     schema: {

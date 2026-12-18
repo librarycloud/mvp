@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api } from "../utils/api";
 import { useClientPagination } from "../composables/useClientPagination";
@@ -24,11 +24,31 @@ const periods = ref<any[]>([]),
   itemDialog = ref(false),
   employeeId = ref<number | "">(""),
   itemId = ref<number | "">("");
+const paymentStatus = ref<{ hasPaid: boolean; voucher: any | null } | null>(null);
+const availableSalaryBankTxs = ref<any[]>([]);
+const conflictingSalaryBankTxs = ref<any[]>([]);
 const payForm = ref({
   payableAccountId: "" as number | "",
   bankAccountId: "" as number | "",
   taxPayableAccountId: "" as number | "",
   paymentDate: todayBusinessDate(),
+  bankTransactionId: "" as number | "",
+});
+const salaryExpenseOptions = computed(() => {
+  const preferred = accounts.value.filter((a: any) => a.code.startsWith("6602") || a.code.startsWith("6601") || a.code.startsWith("5001"));
+  const others = accounts.value.filter((a: any) => !a.code.startsWith("6602") && !a.code.startsWith("6601") && !a.code.startsWith("5001"));
+  return [...preferred, ...others];
+});
+const salaryPayableOptions = computed(() => {
+  const preferred = accounts.value.filter((a: any) => a.code.startsWith("2211"));
+  const others = accounts.value.filter((a: any) => !a.code.startsWith("2211"));
+  return [...preferred, ...others];
+});
+const salaryBankAccountOptions = computed(() => {
+  if (payForm.value.bankTransactionId) {
+    return accounts.value.filter((acc: any) => acc.code.startsWith("1002"));
+  }
+  return accounts.value.filter((acc: any) => acc.code.startsWith("1001") || acc.code.startsWith("1002") || acc.code.startsWith("1012"));
 });
 const {
   page,
@@ -60,9 +80,10 @@ async function load() {
   if (!periodId.value) return;
   loading.value = true;
   try {
-    [salaries.value, summary.value] = await Promise.all([
+    [salaries.value, summary.value, paymentStatus.value] = await Promise.all([
       api.get<any[]>("/salaries/" + periodId.value),
       api.get("/salaries/" + periodId.value + "/summary"),
+      api.get<{ hasPaid: boolean; voucher: any | null }>(`/salaries/${periodId.value}/payment-status`).catch(() => null),
     ]);
   } finally {
     loading.value = false;
@@ -186,18 +207,43 @@ async function importFile(event: Event) {
 function downloadImportTemplate() {
   return api.download("/salaries/import-template", "工资批量导入模板.xlsx");
 }
-function openPayDialog() {
+async function openPayDialog() {
   if (!periodId.value) return ElMessage.warning("请先选择会计期间");
   const defaultPayable = accountForm.value.payableAccountId || accounts.value.find((a: any) => a.code === "2211" || a.code.startsWith("2211"))?.id || "";
-  const defaultBank = accounts.value.find((a: any) => a.code === "1002" || a.code.startsWith("1002"))?.id || "";
-  const defaultTaxPayable = accounts.value.find((a: any) => a.code === "222116")?.id || "";
+  const defaultBank = accounts.value.find((a: any) => a.code === "1002")
+    ?? accounts.value.find((a: any) => a.code.startsWith("1002"))
+    ?? accounts.value.find((a: any) => a.code.startsWith("1001"));
+  const defaultTaxPayable = accounts.value.find((a: any) => a.code === "222116" || a.code.startsWith("222116"))?.id || "";
   payForm.value = {
     payableAccountId: defaultPayable,
-    bankAccountId: defaultBank,
+    bankAccountId: defaultBank?.id || "",
     taxPayableAccountId: defaultTaxPayable,
     paymentDate: todayBusinessDate(),
+    bankTransactionId: "",
   };
+  const targetNet = Number(summary.value.netAmount ?? 0);
+  const [unpostedRes, voucheredRes] = await Promise.all([
+    api.get<{ items: any[] }>("/bank-transactions?voucherStatus=UNPOSTED&pageSize=100").catch(() => ({ items: [] })),
+    api.get<{ items: any[] }>("/bank-transactions?voucherStatus=VOUCHERED&pageSize=100").catch(() => ({ items: [] })),
+  ]);
+  availableSalaryBankTxs.value = (unpostedRes.items ?? []).filter((tx: any) =>
+    Number(tx.amount) < 0 && targetNet > 0 && Math.abs(Math.abs(Number(tx.amount)) - targetNet) < 0.005,
+  );
+  conflictingSalaryBankTxs.value = (voucheredRes.items ?? []).filter((tx: any) =>
+    Number(tx.amount) < 0
+    && targetNet > 0
+    && Math.abs(Math.abs(Number(tx.amount)) - targetNet) < 0.005
+    && tx.voucher?.status !== 3
+    && tx.voucher?.sourceType === "BANK_TRANSACTION",
+  );
   payDialog.value = true;
+}
+function handleSalaryBankTxChange(txId: number | "") {
+  if (!txId) return;
+  const bank1002 = accounts.value.filter((a: any) => a.code.startsWith("1002"));
+  if (!bank1002.some((a: any) => a.id === payForm.value.bankAccountId)) {
+    payForm.value.bankAccountId = bank1002[0]?.id ?? "";
+  }
 }
 async function submitPay() {
   if (paying.value) return;
@@ -211,6 +257,7 @@ async function submitPay() {
       bankAccountId: Number(payForm.value.bankAccountId),
       ...(payForm.value.taxPayableAccountId ? { taxPayableAccountId: Number(payForm.value.taxPayableAccountId) } : {}),
       ...(payForm.value.paymentDate ? { paymentDate: payForm.value.paymentDate } : {}),
+      ...(payForm.value.bankTransactionId ? { bankTransactionId: Number(payForm.value.bankTransactionId) } : {}),
     });
     payDialog.value = false;
     ElMessage.success(`工资发放凭证【${res.voucherNo}】已生成并入账`);
@@ -218,6 +265,21 @@ async function submitPay() {
   } finally {
     paying.value = false;
   }
+}
+async function cancelSalaryPayment() {
+  if (!periodId.value) return;
+  let res: { value: string };
+  try {
+    res = await ElMessageBox.prompt("请输入撤销工资发放原因", "撤销工资发放", {
+      inputPlaceholder: "例如：人数/实发金额调整需重发",
+      inputValidator: (v) => Boolean(v?.trim()) || "撤销原因不能为空",
+    });
+  } catch {
+    return;
+  }
+  const result = await api.post<any>(`/salaries/${periodId.value}/payment/cancel`, { reason: res.value });
+  ElMessage.success(`已撤销发放凭证【${result.voidedVoucherNo}】`);
+  await load();
 }
 function exportFile() {
   return api.download(
@@ -273,7 +335,7 @@ onMounted(support);
           placeholder="工资费用科目"
           style="width: 210px"
           ><el-option
-            v-for="a in accounts"
+            v-for="a in salaryExpenseOptions"
             :key="a.id"
             :label="a.code + ' ' + a.name"
             :value="a.id" /></el-select
@@ -283,7 +345,7 @@ onMounted(support);
           placeholder="应付工资科目"
           style="width: 210px"
           ><el-option
-            v-for="a in accounts"
+            v-for="a in salaryPayableOptions"
             :key="a.id"
             :label="a.code + ' ' + a.name"
             :value="a.id" /></el-select
@@ -294,12 +356,16 @@ onMounted(support);
           @click="generate"
           >生成工资</el-button
         ><el-button
+          v-if="!paymentStatus?.hasPaid"
           type="success"
           plain
           :disabled="!salaries.length"
           @click="openPayDialog"
           >发放工资</el-button
-        ><el-button @click="downloadImportTemplate">下载模板</el-button><label class="el-button"
+        ><template v-else>
+          <el-tag type="success">已发:{{ paymentStatus.voucher?.voucherNo }}</el-tag>
+          <el-button type="danger" plain size="small" @click="cancelSalaryPayment">撤销发放</el-button>
+        </template><el-button @click="downloadImportTemplate">下载模板</el-button><label class="el-button"
           ><input type="file" accept=".xlsx" hidden @change="importFile" />导入
           Excel</label
         ><el-button @click="exportFile">导出 Excel</el-button>
@@ -468,7 +534,7 @@ onMounted(support);
       ><el-button type="primary" @click="saveItem">保存</el-button></template
     ></el-dialog
   >
-  <el-dialog v-model="payDialog" title="发放员工工资并生成付款凭证" width="520px">
+  <el-dialog v-model="payDialog" title="发放员工工资并生成付款凭证" width="540px">
     <el-alert
       type="info"
       :closable="false"
@@ -476,23 +542,36 @@ onMounted(support);
       style="margin-bottom: 14px"
       :title="`当前期间实发合计 ¥${Number(summary.netAmount ?? 0).toFixed(2)}，代扣个税合计 ¥${Number(summary.individualIncomeTax ?? 0).toFixed(2)}`"
     />
+    <el-alert
+      v-if="!availableSalaryBankTxs.length && conflictingSalaryBankTxs.length"
+      type="warning"
+      :closable="false"
+      show-icon
+      style="margin-bottom: 14px"
+      :title="`防重记账提醒：检测到等额银行流水已在【银行流水】生成凭证（${conflictingSalaryBankTxs.map((tx: any) => tx.voucher?.voucherNo).filter(Boolean).join('、')}）。请先在银行流水撤销或核对后发放，以免重复记账！`"
+    />
     <el-form label-width="120px">
       <el-form-item label="发放日期" required>
         <el-date-picker v-model="payForm.paymentDate" type="date" value-format="YYYY-MM-DD" style="width: 100%" />
       </el-form-item>
       <el-form-item label="应付工资科目" required>
         <el-select v-model="payForm.payableAccountId" filterable style="width: 100%">
-          <el-option v-for="a in accounts" :key="a.id" :label="`${a.code} ${a.name}`" :value="a.id" />
+          <el-option v-for="a in salaryPayableOptions" :key="a.id" :label="`${a.code} ${a.name}`" :value="a.id" />
         </el-select>
       </el-form-item>
       <el-form-item label="付款银行科目" required>
         <el-select v-model="payForm.bankAccountId" filterable style="width: 100%">
-          <el-option v-for="a in accounts.filter(acc => acc.code.startsWith('1001') || acc.code.startsWith('1002'))" :key="a.id" :label="`${a.code} ${a.name}`" :value="a.id" />
+          <el-option v-for="a in salaryBankAccountOptions" :key="a.id" :label="`${a.code} ${a.name}`" :value="a.id" />
         </el-select>
       </el-form-item>
       <el-form-item label="代扣个税科目">
         <el-select v-model="payForm.taxPayableAccountId" filterable clearable placeholder="可选：222116 应交个人所得税" style="width: 100%">
           <el-option v-for="a in accounts.filter(acc => acc.code.startsWith('2221'))" :key="a.id" :label="`${a.code} ${a.name}`" :value="a.id" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="关联银行流水">
+        <el-select v-model="payForm.bankTransactionId" clearable filterable placeholder="可选：绑定实发工资银行流出流水" no-data-text="暂无未入账且金额等于实发合计的流出流水" style="width: 100%" @change="handleSalaryBankTxChange">
+          <el-option v-for="tx in availableSalaryBankTxs" :key="tx.id" :label="`${String(tx.transactionDate).slice(0, 10)} ${tx.payeeName ?? tx.summary ?? tx.transactionNo} ¥${Math.abs(Number(tx.amount)).toFixed(2)}`" :value="tx.id" />
         </el-select>
       </el-form-item>
     </el-form>

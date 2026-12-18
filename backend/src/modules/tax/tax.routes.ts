@@ -13,7 +13,7 @@ const declarationBody = Type.Object(
   { additionalProperties: false },
 );
 const adjustmentBody = Type.Object({ lines: Type.Array(Type.Object({ lineCode: Type.String({ minLength: 1, maxLength: 64 }), adjustmentAmount: Type.String({ pattern: "^-?\\d{1,15}(?:\\.\\d{1,4})?$" }), remark: Type.Optional(Type.String({ maxLength: 500 })) }), { minItems: 1 }) });
-const paymentBody = Type.Object({ amount: Type.String({ pattern: "^\\d{1,15}(?:\\.\\d{1,4})?$" }), paymentDate: Type.String({ format: "date" }), paymentReference: Type.Optional(Type.String({ maxLength: 100 })), bankTransactionId: Type.Optional(Type.Integer({ minimum: 1 })) });
+const paymentBody = Type.Object({ amount: Type.String({ pattern: "^\\d{1,15}(?:\\.\\d{1,4})?$" }), paymentDate: Type.String({ format: "date" }), paymentReference: Type.Optional(Type.String({ maxLength: 100 })), bankTransactionId: Type.Optional(Type.Integer({ minimum: 1 })), bankAccountId: Type.Optional(Type.Integer({ minimum: 1 })) });
 
 async function authenticate(request: FastifyRequest) { await request.jwtVerify(); if (request.user.type !== "access") throw unauthorized("请使用访问令牌"); }
 async function editor(request: FastifyRequest) { await authenticate(request); requireRole(request.user.role, ["ADMIN", "FINANCE_MANAGER", "ACCOUNTANT"], "仅会计或财务主管可以生成和调整税务申报底稿"); }
@@ -33,6 +33,7 @@ export async function taxRoutes(app: FastifyInstance, options: { controller: Tax
   app.get("/declarations/:id/risks", { preHandler: authenticate, schema: { tags: ["税务申报"], summary: "金税四期申报前风险自检", security: [{ bearerAuth: [] }], params: id }, handler: options.controller.inspectRisks });
   app.post("/declarations/:id/declare", { preHandler: manager, schema: { tags: ["税务申报"], security: [{ bearerAuth: [] }], params: id, body: Type.Object({ declarationNo: Type.String({ minLength: 1, maxLength: 100 }) }) }, handler: options.controller.declare });
   app.post("/declarations/:id/payments", { preHandler: payer, schema: { tags: ["税务申报"], security: [{ bearerAuth: [] }], params: id, body: paymentBody }, handler: options.controller.pay });
+  app.post("/payments/:paymentId/cancel", { preHandler: manager, schema: { tags: ["税务申报"], summary: "撤销税款缴纳并作废凭证", security: [{ bearerAuth: [] }], params: Type.Object({ paymentId: Type.Integer({ minimum: 1 }) }), body: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 500 }) }) }, handler: options.controller.cancelPayment });
   app.post("/accrue-surcharges", {
     preHandler: editor,
     schema: {
@@ -43,4 +44,6 @@ export async function taxRoutes(app: FastifyInstance, options: { controller: Tax
     },
     handler: options.controller.accrueSurcharges,
   });
+  app.get("/surcharges/:periodId/status", { preHandler: authenticate, schema: { tags: ["税务申报"], summary: "查询期间附加税计提状态", security: [{ bearerAuth: [] }], params: Type.Object({ periodId: Type.Integer({ minimum: 1 }) }) }, handler: options.controller.surchargeStatus });
+  app.post("/surcharges/:periodId/cancel", { preHandler: manager, schema: { tags: ["税务申报"], summary: "撤销附加税费计提凭证", security: [{ bearerAuth: [] }], params: Type.Object({ periodId: Type.Integer({ minimum: 1 }) }), body: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 500 }) }) }, handler: options.controller.cancelSurcharges });
 }

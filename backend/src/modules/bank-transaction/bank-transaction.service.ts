@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { AppError } from "../../common/errors/app-error.js";
-import { ACCOUNTING_PERIOD_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
+import { AppError, PeriodClosedException } from "../../common/errors/app-error.js";
+import { canManageAccounting } from "../../common/auth/authorization.js";
+import { ACCOUNTING_PERIOD_STATUS, AI_SUGGESTION_STATUS, VOUCHER_STATUS } from "../../common/status-codes.js";
 import type { FileStorage } from "../../infrastructure/storage/file-storage.js";
 import type { BankFileParser } from "./bank-file-parser.js";
 import type {
@@ -12,6 +13,7 @@ import type {
   BankImportContext,
   BankTransactionFilter,
 } from "./bank-transaction.types.js";
+import type { AuthRole } from "../auth/auth.types.js";
 import type { AccountingPeriodRepository } from "../accounting-period/accounting-period.types.js";
 import { CmbDirectClient } from "./cmb-direct-client.js";
 import { getNextVoucherNumber } from "../voucher/voucher-numbering.helper.js";
@@ -241,11 +243,23 @@ export class BankTransactionService {
     }
     const prisma = this.database();
     return prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM bank_transactions WHERE id = ${transactionId} AND deleted_at IS NULL FOR UPDATE`;
+      }
       const transaction = await tx.bankTransaction.findFirst({
         where: { id: transactionId, deletedAt: null },
+        include: {
+          reimbursementPayment: { select: { id: true } },
+          taxPayment: { select: { id: true } },
+          receivableSettlement: { select: { id: true } },
+          payableSettlement: { select: { id: true } },
+        },
       });
       if (!transaction) throw new AppError("BANK_TRANSACTION_NOT_FOUND", "银行流水不存在", 404);
       if (transaction.voucherId) throw new AppError("BANK_TRANSACTION_ALREADY_HAS_VOUCHER", "该银行流水已生成记账凭证", 409);
+      if (transaction.reimbursementPayment || transaction.taxPayment || transaction.receivableSettlement || transaction.payableSettlement) {
+        throw new AppError("BANK_TRANSACTION_ALREADY_USED", "该银行流水已被报销、缴税或往来核销占用，不能重复生单", 409);
+      }
 
       const postingDate = transaction.transactionDate ?? transaction.transactionTime;
       const period = this.periodRepository
@@ -384,6 +398,148 @@ export class BankTransactionService {
       });
 
       return voucher;
+    });
+  }
+
+  async cancelVoucher(
+    transactionId: number,
+    reason: string,
+    actor?: { actorId: number; role: AuthRole },
+  ) {
+    if (!actor?.actorId || !canManageAccounting(actor.role)) {
+      throw new AppError("FORBIDDEN", "仅系统管理员或财务主管可以撤销银行流水生成的凭证", 403);
+    }
+    const trimmed = reason.trim();
+    if (!trimmed || trimmed.length > 500) {
+      throw new AppError("INVALID_VOID_REASON", "撤销原因不能为空且不能超过500字", 400);
+    }
+    const prisma = this.database();
+    return prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM bank_transactions WHERE id = ${transactionId} AND deleted_at IS NULL FOR UPDATE`;
+      }
+      const transaction = await tx.bankTransaction.findFirst({
+        where: { id: transactionId, deletedAt: null },
+        include: {
+          voucher: { select: { id: true, voucherNo: true, status: true, periodId: true, sourceType: true } },
+          reimbursementPayment: { select: { id: true, reimbursementNo: true } },
+          taxPayment: { select: { id: true } },
+          receivableSettlement: { select: { id: true, receiptNo: true } },
+          payableSettlement: { select: { id: true, paymentNo: true } },
+          reconciliationMatches: { where: { deletedAt: null }, take: 1, select: { id: true } },
+        },
+      });
+      if (!transaction) throw new AppError("BANK_TRANSACTION_NOT_FOUND", "银行流水不存在", 404);
+      if (!transaction.voucherId || !transaction.voucher) {
+        throw new AppError("BANK_TRANSACTION_NOT_VOUCHERED", "该银行流水尚未生成或关联记账凭证", 409);
+      }
+      if (transaction.reimbursementPayment) {
+        throw new AppError(
+          "BANK_TRANSACTION_REIMBURSEMENT_MANAGED",
+          `该流水已绑定报销单（${transaction.reimbursementPayment.reimbursementNo}），请在「费用报销」模块撤销付款`,
+          409,
+        );
+      }
+      if (transaction.taxPayment) {
+        throw new AppError("BANK_TRANSACTION_TAX_MANAGED", "该流水已绑定税款缴纳，不能从银行流水直接撤销", 409);
+      }
+      if (transaction.receivableSettlement || transaction.payableSettlement) {
+        throw new AppError("BANK_TRANSACTION_AR_AP_MANAGED", "该流水已绑定往来核销，请在「往来管理」模块撤销核销", 409);
+      }
+      if (transaction.reconciliationMatches.length > 0) {
+        throw new AppError("BANK_TRANSACTION_RECONCILED", "该流水已参与银行对账匹配，请先在「银行对账」取消匹配后再撤销凭证", 409);
+      }
+      if (typeof (tx as any).bankReconciliationMatch?.findFirst === "function") {
+        const voucherMatch = await (tx as any).bankReconciliationMatch.findFirst({
+          where: { deletedAt: null, voucherEntry: { voucherId: transaction.voucherId } },
+          select: { id: true },
+        });
+        if (voucherMatch) {
+          throw new AppError("BANK_TRANSACTION_RECONCILED", "关联凭证已在「银行对账」完成匹配，请先取消匹配后再撤销", 409);
+        }
+      }
+
+      if (transaction.voucher.periodId && (tx as any).accountingPeriod?.findFirst) {
+        const period = await (tx as any).accountingPeriod.findFirst({
+          where: { id: transaction.voucher.periodId, deletedAt: null },
+          select: { id: true, periodCode: true, status: true },
+        });
+        if (period && period.status !== ACCOUNTING_PERIOD_STATUS.OPEN) {
+          throw new PeriodClosedException({ periodId: period.id, periodCode: period.periodCode, status: period.status });
+        }
+      }
+
+      const now = new Date();
+      const generatedEvent = await tx.accountingEvent.findFirst({
+        where: {
+          voucherId: transaction.voucherId,
+          sourceType: "BankTransaction",
+          sourceId: transactionId,
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+
+      const isBankGenerated = transaction.voucher.sourceType === "BANK_TRANSACTION" || Boolean(generatedEvent);
+      let voidedVoucher = false;
+      if (isBankGenerated && transaction.voucher.status !== VOUCHER_STATUS.VOID) {
+        await tx.voucher.update({
+          where: { id: transaction.voucherId },
+          data: {
+            status: VOUCHER_STATUS.VOID,
+            voidById: actor.actorId,
+            voidAt: now,
+            voidReason: trimmed,
+          },
+        });
+        if (typeof (tx as any).aiSuggestion?.updateMany === "function") {
+          await (tx as any).aiSuggestion.updateMany({
+            where: { voucherId: transaction.voucherId, deletedAt: null },
+            data: { voucherId: null, status: AI_SUGGESTION_STATUS.GENERATED, acceptedAt: null },
+          });
+        }
+        voidedVoucher = true;
+      }
+
+      await tx.accountingEvent.updateMany({
+        where: {
+          voucherId: transaction.voucherId,
+          sourceType: "BankTransaction",
+          sourceId: transactionId,
+          deletedAt: null,
+        },
+        data: { deletedAt: now },
+      });
+      await tx.voucherSource.updateMany({
+        where: {
+          voucherId: transaction.voucherId,
+          bankTransactionId: transactionId,
+          deletedAt: null,
+        },
+        data: { deletedAt: now },
+      });
+      await tx.bankTransaction.update({
+        where: { id: transactionId },
+        data: { voucherId: null },
+      });
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.actorId,
+          action: "UPDATE",
+          resourceType: "BankTransaction",
+          resourceId: transactionId,
+          description: voidedVoucher ? "撤销银行流水凭证并作废关联凭证" : "解除银行流水凭证关联",
+          beforeData: { voucherId: transaction.voucherId, voucherNo: transaction.voucher.voucherNo },
+          afterData: { voucherId: null, voidedVoucher, reason: trimmed },
+        },
+      });
+
+      return {
+        transactionId,
+        voucherId: transaction.voucherId,
+        voucherNo: transaction.voucher.voucherNo,
+        voidedVoucher,
+      };
     });
   }
 

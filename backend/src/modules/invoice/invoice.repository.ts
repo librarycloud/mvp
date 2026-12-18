@@ -191,7 +191,7 @@ export class PrismaInvoiceRepository implements InvoiceRepository {
           where: { deletedAt: null, voucher: { deletedAt: null, status: { not: VOUCHER_STATUS.VOID } } },
           include: {
             voucher: {
-              select: { id: true, voucherNo: true, voucherDate: true, postingDate: true, status: true, summary: true, totalDebit: true, totalCredit: true },
+              select: { id: true, voucherNo: true, voucherDate: true, postingDate: true, status: true, sourceType: true, summary: true, totalDebit: true, totalCredit: true },
             },
           },
           orderBy: { createdAt: "asc" },
@@ -226,6 +226,13 @@ export class PrismaInvoiceRepository implements InvoiceRepository {
       const source = await tx.voucherSource.findFirst({ where: { invoiceId, voucherId, deletedAt: null }, include: { voucher: { select: { voucherNo: true, status: true } } } });
       if (!source) throw new AppError("INVOICE_VOUCHER_LINK_NOT_FOUND", "未找到发票与凭证的关联", 404);
       if (source.voucher.status === VOUCHER_STATUS.VOID) throw new AppError("VOID_VOUCHER_LINK_MANAGED", "作废凭证的来源关联由凭证恢复流程管理", 409);
+      const generatedEvent = await tx.accountingEvent.findFirst({
+        where: { voucherId, eventType: "INVOICE_VOUCHER_GENERATED", sourceType: "Invoice", sourceId: invoiceId, deletedAt: null },
+        select: { id: true },
+      });
+      if (generatedEvent) {
+        throw new AppError("INVOICE_GENERATED_VOUCHER_MANAGED", "该凭证由本发票自动生成，请点击“撤销凭证”作废原凭证", 409);
+      }
       await tx.voucherSource.update({ where: { id: source.id }, data: { deletedAt: new Date() } });
       if (invoice.voucherId === voucherId) {
         const replacement = await tx.voucherSource.findFirst({

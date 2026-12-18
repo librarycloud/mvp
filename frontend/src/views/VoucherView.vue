@@ -530,6 +530,51 @@ function sourceManaged(row: any) {
   return Number(row._count?.accountingEvents ?? 0) > 0;
 }
 
+const SOURCE_MODULE_LABELS: Record<string, string> = {
+  BANK_TRANSACTION_VOUCHER_GENERATED: "银行流水",
+  BankTransaction: "银行流水",
+  INVOICE_VOUCHER_GENERATED: "电子发票",
+  Invoice: "电子发票",
+  REIMBURSEMENT_PAYMENT: "费用报销",
+  Reimbursement: "费用报销",
+  SALARY: "工资计提",
+  SALARY_PAYMENT: "工资发放",
+  Salary: "薪酬管理",
+  DEPRECIATION: "资产折旧",
+  FixedAsset: "固定资产",
+  DepreciationRecord: "资产折旧",
+  DEFERRED_EXPENSE_AMORTIZATION: "待摊摊销",
+  DeferredExpense: "待摊费用",
+  FIXED_ASSET_DISPOSAL: "资产处置",
+  FixedAssetDisposal: "资产处置",
+  TAX_SURCHARGE_ACCRUAL: "附加税计提",
+  TAX_PAYMENT: "税款缴纳",
+  TaxPayment: "税款缴纳",
+  RECEIPT: "应收核销",
+  ReceivableSettlement: "应收核销",
+  PAYMENT: "应付核销",
+  PayableSettlement: "应付核销",
+  MONTHLY_PNL: "月度损益结转",
+  MonthlyPnlClosing: "月度损益结转",
+  YEAR_END: "年度结转",
+  YearEndClosing: "年度结转",
+  AccountingPeriod: "税务/期末结转",
+  CASHIER_SIGN: "出纳签字",
+};
+
+function sourceModuleLabel(row: any) {
+  const src = row?.managedSource;
+  if (!src) return "";
+  return SOURCE_MODULE_LABELS[src.eventType] || (src.sourceType && SOURCE_MODULE_LABELS[src.sourceType]) || src.sourceType || "";
+}
+
+function sourceTooltip(row: any) {
+  const desc = row?.managedSource?.description;
+  const label = sourceModuleLabel(row);
+  if (desc && label) return `来源模块：${label}｜${desc}`;
+  return desc || (label ? `来源模块：${label}` : "请在生成该凭证的业务模块中撤销或作废");
+}
+
 // 凭证断号重排
 const reorderVisible = ref(false);
 const reorderYear = ref(new Date().getFullYear());
@@ -642,6 +687,10 @@ function closeDetail() {
 }
 
 onMounted(async () => {
+  if (route.query.periodId !== undefined && route.query.periodId !== "") {
+    const pid = Number(route.query.periodId);
+    if (Number.isInteger(pid) && pid > 0) periodId.value = pid;
+  }
   if (route.query.status !== undefined && route.query.status !== "") {
     status.value = Number(route.query.status) as Status;
   }
@@ -717,58 +766,62 @@ onUnmounted(() => {
 
     <el-card shadow="never">
       <el-table table-layout="auto" v-loading="loading" :data="rows" stripe @selection-change="selectedRows = $event">
-        <el-table-column type="selection" width="48" />
-        <el-table-column label="凭证号">
+        <el-table-column type="selection" width="44" />
+        <el-table-column label="凭证号" min-width="110">
           <template #default="{ row }">
             <el-button link type="primary" @click="showDetail(row)">{{ row.voucherNo }}</el-button>
           </template>
         </el-table-column>
-        <el-table-column label="凭证日期">
-          <template #default="{ row }">{{ formatBusinessDate(row.voucherDate) }}</template>
+        <el-table-column label="凭证日期" min-width="102">
+          <template #default="{ row }"><span class="nowrap-cell">{{ formatBusinessDate(row.voucherDate) }}</span></template>
         </el-table-column>
-        <el-table-column label="入账日期">
-          <template #default="{ row }">{{ formatBusinessDate(row.postingDate) }}</template>
+        <el-table-column label="入账日期" min-width="102">
+          <template #default="{ row }"><span class="nowrap-cell">{{ formatBusinessDate(row.postingDate) }}</span></template>
         </el-table-column>
-        <el-table-column prop="summary" label="摘要" width="240" show-overflow-tooltip />
-        <el-table-column label="金额" align="right">
+        <el-table-column prop="summary" label="摘要" min-width="200" show-overflow-tooltip />
+        <el-table-column label="金额" align="right" min-width="96">
           <template #default="{ row }">
-            <span :class="{ 'red-text': Number(row.totalDebit) < 0 }">
+            <span class="nowrap-cell" :class="{ 'red-text': Number(row.totalDebit) < 0 }">
               {{ money(row.totalDebit) }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="类别">
+        <el-table-column label="类别" min-width="72">
           <template #default="{ row }">
-            <el-tag :type="categoryColors[row.category as VoucherCategory] ?? categoryColors.OTHER">
+            <el-tag size="small" :type="categoryColors[row.category as VoucherCategory] ?? categoryColors.OTHER">
               {{ categoryLabels[row.category as VoucherCategory] ?? categoryLabels.OTHER }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="状态">
+        <el-table-column label="状态" min-width="78">
           <template #default="{ row }">
-            <el-tag :type="colors[row.status as Status]">{{ labels[row.status as Status] }}</el-tag>
+            <el-tag size="small" :type="colors[row.status as Status]">{{ labels[row.status as Status] }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" min-width="280">
+        <el-table-column label="操作">
           <template #default="{ row }">
-            <el-button link @click="showDetail(row)">查看</el-button>
-            <el-button link @click="openPrint(row)">打印</el-button>
-            <el-button link @click="openCopy(row)">复制</el-button>
-            <el-button v-if="row.status === VOUCHER_STATUS.POSTED" link type="warning" @click="openReverse(row)">冲销</el-button>
-            <el-button v-if="row.status === VOUCHER_STATUS.DRAFT" link type="primary" :disabled="periodLocked(row)" @click="openEdit(row)">编辑</el-button>
-            <el-button v-if="row.status === VOUCHER_STATUS.DRAFT" link type="danger" :disabled="periodLocked(row) || sourceManaged(row)" @click="removeDraft(row)">删除</el-button>
-            <el-button v-if="row.status === VOUCHER_STATUS.DRAFT" link type="primary" :disabled="periodLocked(row)" @click="transition(row, 'submit', '已提交审核')">提交审核</el-button>
-            <template v-if="isAdmin">
-              <el-button v-if="row.status === VOUCHER_STATUS.PENDING && !row.reviewedAt" link type="primary" :disabled="periodLocked(row)" @click="transition(row, 'review', '审核完成')">审核</el-button>
-              <el-button v-if="row.status === VOUCHER_STATUS.PENDING" link :disabled="periodLocked(row)" @click="transition(row, 'unreview', '已取消审核')">取消审核</el-button>
-              <el-button v-if="row.status === VOUCHER_STATUS.PENDING && row.reviewedAt" link type="success" :disabled="periodLocked(row)" @click="transition(row, 'post', '记账完成')">记账</el-button>
-              <el-button v-if="row.status === VOUCHER_STATUS.POSTED" link type="warning" @click="cashierSign(row)">出纳签字</el-button>
-              <el-button v-if="row.status === VOUCHER_STATUS.POSTED && !sourceManaged(row)" link :disabled="periodLocked(row)" @click="transition(row, 'unpost', '已取消记账')">取消记账</el-button>
-              <el-button v-if="row.status === VOUCHER_STATUS.POSTED && !sourceManaged(row)" link type="danger" :disabled="periodLocked(row)" @click="voidVoucher(row)">作废</el-button>
-              <el-button v-if="row.status === VOUCHER_STATUS.VOID && !sourceManaged(row)" link type="primary" :disabled="periodLocked(row)" @click="transition(row, 'restore', '已恢复为草稿')">恢复</el-button>
-              <el-tag v-if="sourceManaged(row)" type="info">请从来源模块撤销</el-tag>
-              <span v-if="periodLocked(row)" class="period-closed">当前期间已关账</span>
-            </template>
+            <div class="voucher-actions">
+              <el-button link @click="showDetail(row)">查看</el-button>
+              <el-button link @click="openPrint(row)">打印</el-button>
+              <el-button link @click="openCopy(row)">复制</el-button>
+              <el-button v-if="row.status === VOUCHER_STATUS.POSTED" link type="warning" @click="openReverse(row)">冲销</el-button>
+              <el-button v-if="row.status === VOUCHER_STATUS.DRAFT" link type="primary" :disabled="periodLocked(row)" @click="openEdit(row)">编辑</el-button>
+              <el-button v-if="row.status === VOUCHER_STATUS.DRAFT" link type="danger" :disabled="periodLocked(row) || sourceManaged(row)" @click="removeDraft(row)">删除</el-button>
+              <el-button v-if="row.status === VOUCHER_STATUS.DRAFT" link type="primary" :disabled="periodLocked(row)" @click="transition(row, 'submit', '已提交审核')">提交审核</el-button>
+              <template v-if="isAdmin">
+                <el-button v-if="row.status === VOUCHER_STATUS.PENDING && !row.reviewedAt" link type="primary" :disabled="periodLocked(row)" @click="transition(row, 'review', '审核完成')">审核</el-button>
+                <el-button v-if="row.status === VOUCHER_STATUS.PENDING" link :disabled="periodLocked(row)" @click="transition(row, 'unreview', '已取消审核')">取消审核</el-button>
+                <el-button v-if="row.status === VOUCHER_STATUS.PENDING && row.reviewedAt" link type="success" :disabled="periodLocked(row)" @click="transition(row, 'post', '记账完成')">记账</el-button>
+                <el-button v-if="row.status === VOUCHER_STATUS.POSTED" link type="warning" @click="cashierSign(row)">出纳签字</el-button>
+                <el-button v-if="row.status === VOUCHER_STATUS.POSTED && !sourceManaged(row)" link :disabled="periodLocked(row)" @click="transition(row, 'unpost', '已取消记账')">取消记账</el-button>
+                <el-button v-if="row.status === VOUCHER_STATUS.POSTED && !sourceManaged(row)" link type="danger" :disabled="periodLocked(row)" @click="voidVoucher(row)">作废</el-button>
+                <el-button v-if="row.status === VOUCHER_STATUS.VOID && !sourceManaged(row) && row.sourceType === 'MANUAL'" link type="primary" :disabled="periodLocked(row)" @click="transition(row, 'restore', '已恢复为草稿')">恢复</el-button>
+                <el-tag v-if="sourceManaged(row) && row.status !== VOUCHER_STATUS.VOID" size="small" type="info" :title="sourceTooltip(row)">
+                  {{ sourceModuleLabel(row) ? `来源:${sourceModuleLabel(row)}` : "来源模块撤销" }}
+                </el-tag>
+                <span v-if="periodLocked(row)" class="period-closed">已关账</span>
+              </template>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -961,6 +1014,24 @@ onUnmounted(() => {
             </template>
           </el-table-column>
         </el-table>
+
+        <div v-if="detail.sources?.length || detail.accountingEvents?.length" style="margin-top: 18px;">
+          <h4 style="margin: 0 0 8px; font-size: 14px; font-weight: 600;">来源追踪与业务事件</h4>
+          <div style="display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #475569;">
+            <div v-for="src in detail.sources" :key="`src-${src.id}`">
+              <el-tag size="small" type="info" style="margin-right: 6px;">关联单据</el-tag>
+              <span v-if="src.bankTransaction">银行流水 #{{ src.bankTransaction.id }}（流水号：{{ src.bankTransaction.transactionNo || '-' }}｜当前绑定凭证：{{ src.bankTransaction.voucherId === detail.id ? '本凭证' : (src.bankTransaction.voucherId ?? '未绑定') }}）</span>
+              <span v-else-if="src.invoice">电子发票 #{{ src.invoice.id }}（号码：{{ src.invoice.invoiceNumber }}｜当前绑定凭证：{{ src.invoice.voucherId === detail.id ? '本凭证' : (src.invoice.voucherId ?? '未绑定') }}）</span>
+            </div>
+            <div v-for="ev in detail.accountingEvents" :key="`ev-${ev.id}`">
+              <el-tag size="small" :type="ev.eventType === 'CASHIER_SIGN' ? 'success' : 'warning'" style="margin-right: 6px;">
+                {{ SOURCE_MODULE_LABELS[ev.eventType] || SOURCE_MODULE_LABELS[ev.sourceType || ''] || ev.eventType }}
+              </el-tag>
+              <span>{{ ev.description || ev.eventType }}</span>
+              <span v-if="ev.sourceId" style="color: #94a3b8; margin-left: 6px;">(来源ID: #{{ ev.sourceId }})</span>
+            </div>
+          </div>
+        </div>
       </template>
     </el-drawer>
 
@@ -1183,5 +1254,21 @@ onUnmounted(() => {
 
 .detail-entries {
   margin-top: 18px;
+}
+
+.nowrap-cell {
+  white-space: nowrap;
+}
+
+.voucher-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.voucher-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 </style>
